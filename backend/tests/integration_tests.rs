@@ -1,18 +1,45 @@
 use backend::db::{self, create_pool, init_db};
 use backend::masking::{mask_secret, resolve_secret};
-use backend::models::{Project, Prompt, Requirement, Task};
-use backend::prompt::{compose_prompt, verify_prompt_order};
+use backend::models::{
+    DevelopLog, Project, ProjectRepo, Prompt, Requirement, Tag, Task, TaskExecution,
+    TestRectificationItem, TestReport,
+};
+use backend::prompt::{compose_prompt_full, verify_prompt_order};
 use tempfile::NamedTempFile;
 
 #[test]
 fn test_strict_prompt_order_verification() {
     let project = Project {
         id: "proj-order-test".to_string(),
-        name: "DevForge Test Project".to_string(),
-        description: "DevForge Test Description".to_string(),
+        name: "vibecoding one Test Project".to_string(),
+        description: "vibecoding one Test Description".to_string(),
         git_url: "https://github.com/snpyeso/vibecoding-one.git".to_string(),
         working_dir: "/workspace/vibecoding-one".to_string(),
         branch: "main".to_string(),
+        repos: vec![
+            ProjectRepo {
+                id: "repo-t-1".to_string(),
+                project_id: "proj-order-test".to_string(),
+                label: "frontend".to_string(),
+                git_url: "https://github.com/snpyeso/vibecoding-one.git".to_string(),
+                branch: "main".to_string(),
+                local_dir: "/workspace/vibecoding-one/frontend".to_string(),
+                is_default: true,
+                created_at: "2026-08-31T00:00:00Z".to_string(),
+                updated_at: "2026-08-31T00:00:00Z".to_string(),
+            },
+            ProjectRepo {
+                id: "repo-t-2".to_string(),
+                project_id: "proj-order-test".to_string(),
+                label: "backend".to_string(),
+                git_url: "https://github.com/snpyeso/vibecoding-one.git".to_string(),
+                branch: "main".to_string(),
+                local_dir: "/workspace/vibecoding-one/backend".to_string(),
+                is_default: false,
+                created_at: "2026-08-31T00:00:00Z".to_string(),
+                updated_at: "2026-08-31T00:00:00Z".to_string(),
+            },
+        ],
         status: "active".to_string(),
         created_at: "2026-08-31T00:00:00Z".to_string(),
         updated_at: "2026-08-31T00:00:00Z".to_string(),
@@ -33,6 +60,7 @@ fn test_strict_prompt_order_verification() {
         id: "task-order-test".to_string(),
         project_id: "proj-order-test".to_string(),
         requirement_id: Some("req-order-test".to_string()),
+        repo_ids: vec!["repo-t-1".to_string(), "repo-t-2".to_string()],
         title: "Test Task Title".to_string(),
         task_type: "develop".to_string(),
         description: "Detailed Task Description".to_string(),
@@ -88,14 +116,16 @@ fn test_strict_prompt_order_verification() {
         },
     ];
 
-    let prompt = compose_prompt(
+    let prompt = compose_prompt_full(
         Some("Custom User Input Override"),
+        Some("regression-tag-2026"),
         &task,
         &task_prompts,
         Some(&requirement),
         &req_prompts,
         &project,
         &proj_prompts,
+        &project.repos,
     );
 
     // Verify boolean order check
@@ -103,27 +133,33 @@ fn test_strict_prompt_order_verification() {
 
     // Explicit position index checks
     let idx_input = prompt.find("# 1. 附加输入").expect("Input section missing");
+    let idx_tag = prompt.find("【携带标签重跑】Tag: regression-tag-2026").expect("Tag missing");
     let idx_task = prompt.find("# 2. 任务目标").expect("Task section missing");
+    let idx_target_repo = prompt.find("目标代码库 (Target Repositories)").expect("Target repo missing");
     let idx_tp1 = prompt.find("Task Prompt Alpha Directive").expect("Task Prompt Alpha missing");
     let idx_tp2 = prompt.find("Task Prompt Beta Directive").expect("Task Prompt Beta missing");
     let idx_req = prompt.find("# 3. 所属需求").expect("Requirement section missing");
     let idx_rp1 = prompt.find("Requirement Prompt Gamma Directive").expect("Req Prompt missing");
     let idx_proj = prompt.find("# 4. 项目上下文").expect("Project section missing");
+    let idx_multi_git = prompt.find("多代码库配置 (Multi-Git Repositories)").expect("Multi Git section missing");
     let idx_pp1 = prompt.find("Project Prompt Delta Directive").expect("Proj Prompt missing");
 
-    assert!(idx_input < idx_task, "Input must precede Task");
-    assert!(idx_task < idx_tp1, "Task header must precede Task prompt 1");
+    assert!(idx_input < idx_tag);
+    assert!(idx_tag < idx_task, "Input with Tag must precede Task");
+    assert!(idx_task < idx_target_repo);
+    assert!(idx_target_repo < idx_tp1);
     assert!(idx_tp1 < idx_tp2, "Task prompt 1 must precede Task prompt 2");
     assert!(idx_tp2 < idx_req, "Task prompts must precede Requirement");
     assert!(idx_req < idx_rp1, "Requirement header must precede Requirement prompt 1");
     assert!(idx_rp1 < idx_proj, "Requirement prompts must precede Project");
-    assert!(idx_proj < idx_pp1, "Project header must precede Project prompt 1");
+    assert!(idx_proj < idx_multi_git);
+    assert!(idx_multi_git < idx_pp1, "Project header & repos must precede Project prompt 1");
 
     // Content checks
     assert!(prompt.contains("Custom User Input Override"));
     assert!(prompt.contains("Test Task Title"));
     assert!(prompt.contains("Test Requirement Title"));
-    assert!(prompt.contains("DevForge Test Project"));
+    assert!(prompt.contains("vibecoding one Test Project"));
 }
 
 #[test]
@@ -134,12 +170,14 @@ fn test_sqlite_seed_and_multi_prompts_persistence() {
     let pool = create_pool(db_path);
     init_db(&pool).expect("Init DB failed");
 
-    // Check seed project (1 project)
+    // Check seed project (1 project with multi repos)
     let projects = db::list_projects(&pool).unwrap();
     assert_eq!(projects.len(), 1, "Expected exactly 1 seeded project");
     let seed_proj = &projects[0];
     assert_eq!(seed_proj.id, "proj-devforge-001");
-    assert_eq!(seed_proj.git_url, "https://github.com/snpyeso/vibecoding-one.git");
+    assert_eq!(seed_proj.repos.len(), 2, "Expected 2 seeded project repos");
+    assert_eq!(seed_proj.repos[0].label, "frontend");
+    assert_eq!(seed_proj.repos[1].label, "backend");
 
     // Check seed project prompts (2 prompts)
     let proj_prompts = db::list_prompts_for_owner(&pool, "project", &seed_proj.id).unwrap();
@@ -187,7 +225,19 @@ fn test_sqlite_seed_and_multi_prompts_persistence() {
     assert!(verify_prompt_order(test_prompt), "Seeded test task prompt must satisfy order");
     assert!(test_prompt.contains("【测试断言规范】"));
     assert!(test_prompt.contains("【四级提示词装配准则】"));
-    assert!(test_prompt.contains("【安全与密钥隔离】"));
+    assert!(test_prompt.contains("【安全与宿主机执行】"));
+
+    // Check seeded tags (3 seeded tags: 2 open, 1 closed)
+    let all_tags = db::list_tags(&pool, None, None, None).unwrap();
+    assert_eq!(all_tags.len(), 3);
+
+    let open_tags = db::list_tags(&pool, None, None, Some("open")).unwrap();
+    assert_eq!(open_tags.len(), 2);
+
+    let closed_tags = db::list_tags(&pool, None, None, Some("closed")).unwrap();
+    assert_eq!(closed_tags.len(), 1);
+    assert_eq!(closed_tags[0].name, "prompt-order-v1");
+    assert!(closed_tags[0].closed_at.is_some());
 
     // Test prompt CRUD & Reorder operations
     let new_prompt = Prompt {
@@ -229,6 +279,84 @@ fn test_sqlite_seed_and_multi_prompts_persistence() {
 }
 
 #[test]
+fn test_tags_lifecycle_and_closed_records() {
+    let tmp_file = NamedTempFile::new().unwrap();
+    let db_path = tmp_file.path().to_str().unwrap();
+
+    let pool = create_pool(db_path);
+    init_db(&pool).expect("Init DB failed");
+
+    // 1. Create a tag on task
+    let tag = Tag {
+        id: "tag-test-001".to_string(),
+        target_type: "task".to_string(),
+        target_id: "task-devforge-001".to_string(),
+        name: "bug:memory-leak".to_string(),
+        color: "terracotta".to_string(),
+        status: "open".to_string(),
+        created_by: "SecurityAudit".to_string(),
+        created_at: "2026-08-31T00:00:00Z".to_string(),
+        closed_at: None,
+    };
+    db::insert_tag(&pool, &tag).unwrap();
+
+    // Verify open tags on task
+    let task_open_tags = db::list_tags(&pool, Some("task"), Some("task-devforge-001"), Some("open")).unwrap();
+    assert!(task_open_tags.iter().any(|t| t.name == "bug:memory-leak"));
+
+    // 2. Close tag
+    db::close_tag(&pool, &tag.id).unwrap();
+    let closed_tag = db::get_tag(&pool, &tag.id).unwrap().unwrap();
+    assert_eq!(closed_tag.status, "closed");
+    assert!(closed_tag.closed_at.is_some());
+
+    // 3. Verify closed tag shows in bottom records query (status = closed)
+    let closed_tags = db::list_tags(&pool, Some("task"), Some("task-devforge-001"), Some("closed")).unwrap();
+    assert!(closed_tags.iter().any(|t| t.id == tag.id));
+
+    // 4. Reopen tag
+    db::reopen_tag(&pool, &tag.id).unwrap();
+    let reopened = db::get_tag(&pool, &tag.id).unwrap().unwrap();
+    assert_eq!(reopened.status, "open");
+    assert!(reopened.closed_at.is_none());
+
+    // 5. Delete tag
+    let deleted = db::delete_tag(&pool, &tag.id).unwrap();
+    assert!(deleted);
+    let after_del = db::get_tag(&pool, &tag.id).unwrap();
+    assert!(after_del.is_none());
+
+    // 6. Test Tag with target_type = "test"
+    let test_tag = Tag {
+        id: "tag-test-type-001".to_string(),
+        target_type: "test".to_string(),
+        target_id: "task-devforge-001".to_string(),
+        name: "regression-e2e-2026".to_string(),
+        color: "lavender".to_string(),
+        status: "open".to_string(),
+        created_by: "QALead".to_string(),
+        created_at: "2026-08-31T00:00:00Z".to_string(),
+        closed_at: None,
+    };
+    db::insert_tag(&pool, &test_tag).unwrap();
+
+    let open_test_tags = db::list_tags(&pool, Some("test"), Some("task-devforge-001"), Some("open")).unwrap();
+    assert_eq!(open_test_tags.len(), 1);
+    assert_eq!(open_test_tags[0].name, "regression-e2e-2026");
+
+    // Close test tag
+    db::close_tag(&pool, &test_tag.id).unwrap();
+    let closed_test_tags = db::list_tags(&pool, Some("test"), Some("task-devforge-001"), Some("closed")).unwrap();
+    assert_eq!(closed_test_tags.len(), 1);
+    assert_eq!(closed_test_tags[0].id, "tag-test-type-001");
+
+    // Reopen test tag
+    db::reopen_tag(&pool, &test_tag.id).unwrap();
+    let reopened_test = db::get_tag(&pool, &test_tag.id).unwrap().unwrap();
+    assert_eq!(reopened_test.status, "open");
+}
+
+#[test]
 fn test_server_side_masking() {
     let tmp_file = NamedTempFile::new().unwrap();
     let db_path = tmp_file.path().to_str().unwrap();
@@ -267,4 +395,243 @@ fn test_server_side_masking() {
     let brand_new_key = "sk-mock-brand-new-key-11111111";
     let resolved_new = resolve_secret(Some(brand_new_key), stored.openai_api_key.as_deref());
     assert_eq!(resolved_new.as_deref(), Some(brand_new_key));
+}
+
+#[test]
+fn test_task_multi_repo_support() {
+    let tmp_file = NamedTempFile::new().unwrap();
+    let db_path = tmp_file.path().to_str().unwrap();
+
+    let pool = create_pool(db_path);
+    init_db(&pool).expect("Init DB failed");
+
+    // 1. Verify seeded tasks have multi-repo support
+    let tasks = db::list_tasks(&pool, None, None).unwrap();
+    assert!(!tasks.is_empty());
+    for t in &tasks {
+        assert_eq!(t.repo_ids.len(), 2, "Seeded tasks should target 2 repos");
+        assert!(t.repo_ids.contains(&"repo-seed-001".to_string()));
+        assert!(t.repo_ids.contains(&"repo-seed-002".to_string()));
+    }
+
+    // 2. Insert a new task targeting multiple repos
+    let new_task = Task {
+        id: "task-multi-repo-001".to_string(),
+        project_id: "proj-devforge-001".to_string(),
+        requirement_id: Some("req-devforge-001".to_string()),
+        repo_ids: vec!["repo-seed-001".to_string(), "repo-seed-002".to_string()],
+        title: "Multi-repo test task".to_string(),
+        task_type: "develop".to_string(),
+        description: "Task running across frontend and backend".to_string(),
+        user_input: Some("Test user input".to_string()),
+        status: "pending".to_string(),
+        composed_prompt: None,
+        created_at: "2026-08-31T00:00:00Z".to_string(),
+        updated_at: "2026-08-31T00:00:00Z".to_string(),
+    };
+    db::insert_task(&pool, &new_task).unwrap();
+
+    // 3. Fetch task back and verify repo_ids
+    let fetched = db::get_task(&pool, "task-multi-repo-001").unwrap().unwrap();
+    assert_eq!(fetched.repo_ids, vec!["repo-seed-001".to_string(), "repo-seed-002".to_string()]);
+
+    // 4. Update task repo_ids
+    let mut updated = fetched;
+    updated.repo_ids = vec!["repo-seed-001".to_string()];
+    db::update_task(&pool, &updated).unwrap();
+
+    let fetched_after = db::get_task(&pool, "task-multi-repo-001").unwrap().unwrap();
+    assert_eq!(fetched_after.repo_ids, vec!["repo-seed-001".to_string()]);
+}
+
+#[test]
+fn test_gitlab_ssh_support_and_settings_persistence() {
+    let tmp_file = NamedTempFile::new().unwrap();
+    let db_path = tmp_file.path().to_str().unwrap();
+
+    let pool = create_pool(db_path);
+    init_db(&pool).expect("Init DB failed");
+
+    // 1. Validate GitLab SSH URL acceptance
+    let gitlab_cloud = "git@gitlab.com:group/repo.git";
+    let gitlab_self_hosted = "git@gitlab.example.com:group/subgroup/repo.git";
+    let gitlab_ssh_proto = "ssh://git@gitlab.example.com/group/repo.git";
+    let gitlab_https = "https://gitlab.com/group/repo.git";
+
+    assert!(backend::git::is_valid_git_url(gitlab_cloud));
+    assert!(backend::git::is_valid_git_url(gitlab_self_hosted));
+    assert!(backend::git::is_valid_git_url(gitlab_ssh_proto));
+    assert!(backend::git::is_valid_git_url(gitlab_https));
+
+    assert!(backend::git::is_ssh_url(gitlab_cloud));
+    assert!(backend::git::is_ssh_url(gitlab_self_hosted));
+    assert!(backend::git::is_ssh_url(gitlab_ssh_proto));
+    assert!(!backend::git::is_ssh_url(gitlab_https));
+
+    // 2. Test settings persistence with SSH key path and known_hosts
+    let mut settings = db::get_settings(&pool).unwrap();
+    assert!(settings.ssh_key_path.is_none());
+    assert!(settings.known_hosts_path.is_none());
+
+    settings.ssh_key_path = Some("~/.ssh/id_ed25519".to_string());
+    settings.known_hosts_path = Some("~/.ssh/known_hosts".to_string());
+    db::update_settings(&pool, &settings).unwrap();
+
+    let fetched_settings = db::get_settings(&pool).unwrap();
+    assert_eq!(fetched_settings.ssh_key_path.as_deref(), Some("~/.ssh/id_ed25519"));
+    assert_eq!(fetched_settings.known_hosts_path.as_deref(), Some("~/.ssh/known_hosts"));
+
+    // 3. Test GIT_SSH_COMMAND generation with IdentitiesOnly
+    let custom_key = std::path::Path::new("/tmp/test_id_ed25519");
+    let custom_kh = std::path::Path::new("/tmp/test_known_hosts");
+    let ssh_cmd = backend::git::build_git_ssh_command(Some(custom_key), Some(custom_kh));
+
+    assert!(ssh_cmd.contains("IdentitiesOnly=yes"), "Must include IdentitiesOnly=yes when SSH key path is set");
+    assert!(ssh_cmd.contains("-i \"/tmp/test_id_ed25519\""));
+    assert!(ssh_cmd.contains("UserKnownHostsFile=\"/tmp/test_known_hosts\""));
+    assert!(ssh_cmd.contains("BatchMode=yes"));
+    assert!(ssh_cmd.contains("StrictHostKeyChecking=accept-new"));
+
+    // 4. Test GIT_SSH_COMMAND without key path prefers host ssh-agent
+    let agent_cmd = backend::git::build_git_ssh_command(None, None);
+    assert!(!agent_cmd.contains("IdentitiesOnly=yes"));
+    assert!(!agent_cmd.contains("-i"));
+    assert!(agent_cmd.contains("BatchMode=yes"));
+}
+
+#[test]
+fn test_develop_log_and_test_report_lifecycle() {
+    let tmp_file = NamedTempFile::new().unwrap();
+    let db_path = tmp_file.path().to_str().unwrap();
+
+    let pool = create_pool(db_path);
+    init_db(&pool).expect("Init DB failed");
+
+    let task_id = "task-devforge-001";
+
+    // 1. Check seeded develop log exists
+    let seed_dev_logs = db::list_develop_logs(&pool, task_id).unwrap();
+    assert!(!seed_dev_logs.is_empty(), "Expected seeded develop log for task 1");
+    let initial_untested = db::get_latest_untested_develop_log(&pool, task_id).unwrap();
+    assert!(initial_untested.is_some());
+    let dev_log = initial_untested.unwrap();
+    assert_eq!(dev_log.task_id, task_id);
+    assert!(!dev_log.checklist.is_empty());
+
+    // 2. Insert a new develop execution and develop log (with a later timestamp)
+    let later_time = (chrono::Utc::now() + chrono::Duration::seconds(60)).to_rfc3339();
+    let new_dev_exec = TaskExecution {
+        id: "exec-dev-test-002".to_string(),
+        task_id: task_id.to_string(),
+        kind: "develop".to_string(),
+        status: "success".to_string(),
+        prompt: "Develop Prompt".to_string(),
+        agent_mode: "pi_rpc".to_string(),
+        provider: "openai".to_string(),
+        model: "gpt-4o".to_string(),
+        logs: "Develop execution logs".to_string(),
+        tool_calls: "[]".to_string(),
+        summary_json: Some(r#"{"summary":"Updated auth and ssh logic","checklist":["Check ssh-agent fallback"]}"#.to_string()),
+        tested_by_execution_id: None,
+        tested_develop_execution_id: None,
+        started_at: later_time.clone(),
+        completed_at: Some(later_time.clone()),
+        error_message: None,
+    };
+    db::insert_task_execution(&pool, &new_dev_exec).unwrap();
+
+    let new_dev_log = DevelopLog {
+        id: "devlog-test-002".to_string(),
+        task_id: task_id.to_string(),
+        execution_id: new_dev_exec.id.clone(),
+        status: "success".to_string(),
+        summary: "Updated auth and ssh logic".to_string(),
+        checklist: vec!["Check ssh-agent fallback".to_string(), "Verify GitLab SSH handshake".to_string()],
+        tested_by_execution_id: None,
+        tested_at: None,
+        created_at: later_time,
+    };
+    db::insert_develop_log(&pool, &new_dev_log).unwrap();
+
+    // 3. Verify latest untested develop log returns the new log
+    let latest_untested = db::get_latest_untested_develop_log(&pool, task_id).unwrap().unwrap();
+    assert_eq!(latest_untested.id, "devlog-test-002");
+    assert_eq!(latest_untested.summary, "Updated auth and ssh logic");
+    assert_eq!(latest_untested.checklist.len(), 2);
+
+    // 4. Run test and create test report
+    let test_exec = TaskExecution {
+        id: "exec-test-test-001".to_string(),
+        task_id: task_id.to_string(),
+        kind: "test".to_string(),
+        status: "success".to_string(),
+        prompt: "Test prompt verifying devlog-test-002".to_string(),
+        agent_mode: "pi_rpc".to_string(),
+        provider: "openai".to_string(),
+        model: "gpt-4o".to_string(),
+        logs: "Test execution output logs".to_string(),
+        tool_calls: "[]".to_string(),
+        summary_json: None,
+        tested_by_execution_id: None,
+        tested_develop_execution_id: Some(new_dev_exec.id.clone()),
+        started_at: "2026-08-31T01:10:00Z".to_string(),
+        completed_at: Some("2026-08-31T01:12:00Z".to_string()),
+        error_message: None,
+    };
+    db::insert_task_execution(&pool, &test_exec).unwrap();
+
+    let test_report = TestReport {
+        id: "testreport-001".to_string(),
+        task_id: task_id.to_string(),
+        execution_id: test_exec.id.clone(),
+        develop_execution_id: Some(new_dev_exec.id.clone()),
+        develop_log_id: Some(new_dev_log.id.clone()),
+        status: "success".to_string(),
+        title: "测试报告 - Pi RPC 桥接与 SSH 验证".to_string(),
+        summary: "自动化测试完成，部分网络握手需要增加重试机制".to_string(),
+        passed_items: vec!["SSH 密钥加载正常".to_string()],
+        failed_items: vec!["网络重试超时".to_string()],
+        rectification_items: vec![
+            TestRectificationItem {
+                title: "修复 GitLab SSH 握手超时重试".to_string(),
+                detail: "建议在 connect 时增加 5 秒超时与最多 3 次指数退避重试".to_string(),
+                tag_created: Some(false),
+                tag_id: None,
+            }
+        ],
+        created_at: "2026-08-31T01:12:00Z".to_string(),
+    };
+    db::insert_test_report(&pool, &test_report).unwrap();
+
+    // 5. Mark develop log tested
+    db::mark_develop_log_tested(&pool, &new_dev_log.id, &test_exec.id).unwrap();
+
+    // 6. Verify develop log is marked tested
+    let updated_dev_log = db::get_develop_log(&pool, &new_dev_log.id).unwrap().unwrap();
+    assert_eq!(updated_dev_log.tested_by_execution_id.as_deref(), Some(test_exec.id.as_str()));
+    assert!(updated_dev_log.tested_at.is_some());
+
+    // 7. Check list_test_reports
+    let reports = db::list_test_reports(&pool, task_id).unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].rectification_items.len(), 1);
+    assert_eq!(reports[0].rectification_items[0].title, "修复 GitLab SSH 握手超时重试");
+
+    // 8. One-click tag creation from rectification item
+    let rect_item = &reports[0].rectification_items[0];
+    let tag = Tag {
+        id: "tag-rect-001".to_string(),
+        target_type: "test".to_string(),
+        target_id: task_id.to_string(),
+        name: rect_item.title.clone(),
+        color: "terracotta".to_string(),
+        status: "open".to_string(),
+        created_by: "TestReportAI".to_string(),
+        created_at: "2026-08-31T01:13:00Z".to_string(),
+        closed_at: None,
+    };
+    db::insert_tag(&pool, &tag).unwrap();
+
+    let open_tags = db::list_tags(&pool, Some("test"), Some(task_id), Some("open")).unwrap();
+    assert!(open_tags.iter().any(|t| t.name == "修复 GitLab SSH 握手超时重试"));
 }

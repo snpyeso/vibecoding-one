@@ -1,3 +1,24 @@
+export interface ProjectRepo {
+  id: string;
+  project_id: string;
+  label: string; // e.g. "frontend", "backend", "docs"
+  git_url: string;
+  branch: string;
+  local_dir: string;
+  is_default: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectRepoInput {
+  id?: string;
+  label: string;
+  git_url: string;
+  branch?: string;
+  local_dir: string;
+  is_default?: boolean;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -5,6 +26,7 @@ export interface Project {
   git_url: string;
   working_dir: string;
   branch: string;
+  repos?: ProjectRepo[];
   status: string;
   created_at: string;
   updated_at: string;
@@ -13,9 +35,10 @@ export interface Project {
 export interface CreateProjectRequest {
   name: string;
   description?: string;
-  git_url: string;
+  git_url?: string;
   working_dir?: string;
   branch?: string;
+  repos?: ProjectRepoInput[];
 }
 
 export interface UpdateProjectRequest {
@@ -24,7 +47,44 @@ export interface UpdateProjectRequest {
   git_url?: string;
   working_dir?: string;
   branch?: string;
+  repos?: ProjectRepoInput[];
   status?: string;
+}
+
+export interface Tag {
+  id: string;
+  target_type: 'requirement' | 'task' | 'test' | string;
+  target_id: string;
+  name: string;
+  color: 'indigo' | 'sage' | 'ochre' | 'terracotta' | 'lavender' | string;
+  status: 'open' | 'closed';
+  created_by: string;
+  created_at: string;
+  closed_at?: string | null;
+}
+
+export interface CreateTagRequest {
+  target_type: 'requirement' | 'task' | 'test' | string;
+  target_id: string;
+  name: string;
+  color?: string;
+  created_by?: string;
+}
+
+export interface UpdateTagRequest {
+  name?: string;
+  color?: string;
+  status?: 'open' | 'closed' | string;
+  closed_at?: string;
+}
+
+export interface RerunWithTagRequest {
+  tag_name?: string;
+  user_input?: string;
+  provider?: string;
+  model?: string;
+  repo_ids?: string[];
+  repo_id?: string;
 }
 
 export interface GitStatusInfo {
@@ -53,6 +113,7 @@ export interface CreateRequirementRequest {
   content: string;
   priority?: string;
   status?: string;
+  initial_prompts?: string[];
 }
 
 export interface UpdateRequirementRequest {
@@ -66,6 +127,8 @@ export interface Task {
   id: string;
   project_id: string;
   requirement_id?: string | null;
+  repo_ids?: string[];
+  repo_id?: string | null;
   title: string;
   task_type: 'develop' | 'test' | string;
   description: string;
@@ -79,6 +142,8 @@ export interface Task {
 export interface CreateTaskRequest {
   project_id: string;
   requirement_id?: string;
+  repo_ids?: string[];
+  repo_id?: string;
   title: string;
   task_type: string;
   description: string;
@@ -88,6 +153,8 @@ export interface CreateTaskRequest {
 export interface UpdateTaskRequest {
   title?: string;
   requirement_id?: string;
+  repo_ids?: string[];
+  repo_id?: string;
   task_type?: string;
   description?: string;
   user_input?: string;
@@ -98,6 +165,7 @@ export interface UpdateTaskRequest {
 export interface TaskExecution {
   id: string;
   task_id: string;
+  kind?: 'develop' | 'test' | string;
   status: 'running' | 'success' | 'failed' | 'cancelled';
   prompt: string;
   agent_mode: string;
@@ -105,9 +173,46 @@ export interface TaskExecution {
   model: string;
   logs: string;
   tool_calls: string; // JSON string
+  summary_json?: string | null;
+  tested_by_execution_id?: string | null;
+  tested_develop_execution_id?: string | null;
   started_at: string;
   completed_at?: string | null;
   error_message?: string | null;
+}
+
+export interface DevelopLog {
+  id: string;
+  task_id: string;
+  execution_id: string;
+  status: 'success' | 'failed' | 'cancelled' | string;
+  summary: string;
+  checklist: string[];
+  tested_by_execution_id?: string | null;
+  tested_at?: string | null;
+  created_at: string;
+}
+
+export interface TestRectificationItem {
+  title: string;
+  detail: string;
+  tag_created?: boolean;
+  tag_id?: string;
+}
+
+export interface TestReport {
+  id: string;
+  task_id: string;
+  execution_id: string;
+  develop_execution_id?: string | null;
+  develop_log_id?: string | null;
+  status: 'success' | 'failed' | 'cancelled' | string;
+  title: string;
+  summary: string;
+  passed_items: string[];
+  failed_items: string[];
+  rectification_items: TestRectificationItem[];
+  created_at: string;
 }
 
 export interface ToolCallRecord {
@@ -149,6 +254,10 @@ export interface MaskedSettings {
 
   default_provider: 'gemini' | 'openai' | 'custom' | string;
   auto_commit: boolean;
+
+  ssh_key_path?: string | null;
+  ssh_has_key_path?: boolean;
+  known_hosts_path?: string | null;
 }
 
 export interface UpdateSettingsRequest {
@@ -167,6 +276,9 @@ export interface UpdateSettingsRequest {
 
   default_provider?: string;
   auto_commit?: boolean;
+
+  ssh_key_path?: string;
+  known_hosts_path?: string;
 }
 
 export interface TestConnectionRequest {
@@ -174,6 +286,9 @@ export interface TestConnectionRequest {
   api_key?: string;
   base_url?: string;
   model?: string;
+  ssh_key_path?: string;
+  known_hosts_path?: string;
+  host?: string;
 }
 
 export interface TestConnectionResponse {
@@ -181,10 +296,51 @@ export interface TestConnectionResponse {
   message: string;
 }
 
+export interface TestSshConnectionRequest {
+  host?: string;
+  ssh_key_path?: string;
+  known_hosts_path?: string;
+}
+
+export interface TestSshConnectionResponse {
+  success: boolean;
+  message: string;
+  resolved_ssh_command?: string;
+}
+
+export interface GitSyncResult {
+  repo_id: string;
+  label: string;
+  local_dir: string;
+  action: string;
+  message: string;
+  success: boolean;
+}
+
+export interface ComposePromptRequest {
+  user_input?: string;
+  repo_ids?: string[];
+  repo_id?: string;
+  carrying_tag?: string;
+  persist?: boolean;
+}
+
 export interface ComposePromptResponse {
   task_id: string;
   prompt: string;
   order: string[]; // ["input", "task", "requirement", "project"]
+}
+
+export interface RunTaskRequest {
+  user_input?: string;
+  provider?: string;
+  model?: string;
+  repo_ids?: string[];
+  repo_id?: string;
+  carrying_tag?: string;
+  task_type?: 'develop' | 'test' | string;
+  tested_develop_log_id?: string;
+  force?: boolean;
 }
 
 export interface Prompt {
@@ -227,6 +383,12 @@ export interface GenerateRequirementResponse {
   sample_prompts: string[];
 }
 
+export interface SplitRequirementRequest {
+  project_id: string;
+  requirement_id: string;
+  prompt?: string;
+}
+
 export interface GenerateTaskRequest {
   project_id: string;
   requirement_id?: string;
@@ -239,5 +401,12 @@ export interface GenerateTaskResponse {
   task_type: 'develop' | 'test' | string;
   description: string;
   user_input?: string | null;
+  repo_ids?: string[];
   sample_prompts: string[];
+}
+
+export interface GenerateTasksRequest {
+  project_id: string;
+  requirement_id: string;
+  prompt?: string;
 }

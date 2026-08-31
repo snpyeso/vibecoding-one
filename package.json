@@ -1,7 +1,7 @@
 {
-  "name": "devforge",
+  "name": "vibecoding-one",
   "version": "0.1.0",
-  "description": "DevForge - Vue3+Vite+TS Frontend, Rust+SQLite Backend with Pi Coding Agent",
+  "description": "vibecoding one - Vue3+Vite+TS Frontend, Rust+SQLite Backend with Pi Coding Agent",
   "scripts": {
     "dev": "concurrently \"npm --prefix backend run-dev\" \"npm --prefix frontend dev\"",
     "build": "cargo build --release --manifest-path backend/Cargo.toml && npm --prefix frontend run build",
@@ -10,7 +10,7 @@
     "test:frontend": "npm --prefix frontend test"
   },
   "keywords": [
-    "devforge",
+    "vibecoding-one",
     "vue3",
     "rust",
     "sqlite",

@@ -3,26 +3,197 @@
 @tailwind utilities;
 
 @layer base {
+  :root {
+    --paper-base: #f9f6ee;
+    --ink-stroke: #2b241e;
+    --ink-light: #584c40;
+  }
+
   body {
-    @apply bg-slate-950 text-slate-100 antialiased font-sans selection:bg-emerald-500 selection:text-white;
+    background-color: var(--paper-base);
+    color: #2b241e;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    background-image: 
+      radial-gradient(ellipse at 15% 10%, rgba(226, 237, 228, 0.45) 0%, transparent 45%),
+      radial-gradient(ellipse at 85% 15%, rgba(228, 236, 247, 0.4) 0%, transparent 50%),
+      radial-gradient(ellipse at 50% 85%, rgba(251, 234, 227, 0.35) 0%, transparent 60%),
+      radial-gradient(ellipse at 85% 90%, rgba(253, 243, 220, 0.4) 0%, transparent 45%),
+      url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noiseFilter'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noiseFilter)' opacity='0.035'/%3E%3C/svg%3E");
+    background-attachment: fixed;
+    min-height: 100vh;
   }
 }
 
-/* Custom scrollbars */
+/* Watercolor & Hand-drawn sketch styles */
+.paper-grain {
+  background-color: #fdfbf7;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noiseFilter'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.75' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noiseFilter)' opacity='0.04'/%3E%3C/svg%3E");
+}
+
+.ink-card {
+  border: 2px solid #2b241e;
+  border-radius: 14px 18px 12px 16px / 16px 12px 18px 14px;
+  box-shadow: 2.5px 3.5px 0px rgba(43, 36, 30, 0.88);
+  transition: all 0.15s ease-out;
+}
+
+.ink-card-sm {
+  border: 1.5px solid #2b241e;
+  border-radius: 9px 13px 10px 12px / 11px 9px 13px 10px;
+  box-shadow: 1.5px 2px 0px rgba(43, 36, 30, 0.82);
+}
+
+.ink-card-lg {
+  border: 2.5px solid #2b241e;
+  border-radius: 18px 24px 16px 22px / 22px 16px 24px 18px;
+  box-shadow: 4px 6px 0px rgba(43, 36, 30, 0.9);
+}
+
+.ink-btn {
+  border: 2px solid #2b241e;
+  border-radius: 10px 14px 9px 12px / 12px 9px 14px 10px;
+  box-shadow: 2px 2.5px 0px rgba(43, 36, 30, 0.88);
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.12s ease-in-out;
+  user-select: none;
+}
+
+.ink-btn:hover {
+  transform: translate(1px, 1px);
+  box-shadow: 1px 1.5px 0px rgba(43, 36, 30, 0.88);
+}
+
+.ink-btn:active {
+  transform: translate(2px, 2.5px);
+  box-shadow: 0px 0px 0px rgba(43, 36, 30, 0.88);
+}
+
+.ink-btn-sm {
+  border: 1.5px solid #2b241e;
+  border-radius: 7px 10px 6px 9px / 8px 6px 10px 7px;
+  box-shadow: 1.5px 1.5px 0px rgba(43, 36, 30, 0.85);
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.12s ease-in-out;
+}
+
+.ink-btn-sm:hover {
+  transform: translate(0.5px, 0.5px);
+  box-shadow: 1px 1px 0px rgba(43, 36, 30, 0.85);
+}
+
+.ink-btn-sm:active {
+  transform: translate(1.5px, 1.5px);
+  box-shadow: 0px 0px 0px rgba(43, 36, 30, 0.85);
+}
+
+.ink-input {
+  border: 1.5px solid #2b241e;
+  border-radius: 8px 11px 7px 10px / 9px 7px 11px 8px;
+  background-color: #ffffff;
+  box-shadow: inset 1px 1.5px 2px rgba(43, 36, 30, 0.08);
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.ink-input:focus {
+  border-color: #153b69;
+  box-shadow: inset 1px 1.5px 2px rgba(21, 59, 105, 0.12), 0 0 0 2px rgba(228, 236, 247, 0.8);
+}
+
+/* Watercolor Wash Palettes */
+.wash-sage {
+  background-color: #e2ede4;
+  color: #17472c;
+  border-color: #2e6040;
+}
+.wash-sage-btn {
+  background-color: #dcebe0;
+  color: #15452a;
+  border-color: #2b5c3d;
+}
+.wash-sage-btn:hover {
+  background-color: #cfe4d4;
+}
+
+.wash-terracotta {
+  background-color: #fbeae3;
+  color: #7e2712;
+  border-color: #9e371f;
+}
+.wash-terracotta-btn {
+  background-color: #f8e4dc;
+  color: #772410;
+  border-color: #96331c;
+}
+.wash-terracotta-btn:hover {
+  background-color: #f3d7cc;
+}
+
+.wash-indigo {
+  background-color: #e4ecf7;
+  color: #153b69;
+  border-color: #224d80;
+}
+.wash-indigo-btn {
+  background-color: #deeaec;
+  color: #133966;
+  border-color: #1f4a7c;
+}
+.wash-indigo-btn:hover {
+  background-color: #cde0f5;
+}
+
+.wash-ochre {
+  background-color: #fdf3dc;
+  color: #6d4f0b;
+  border-color: #9c751c;
+}
+.wash-ochre-btn {
+  background-color: #faefd2;
+  color: #674a09;
+  border-color: #936e19;
+}
+.wash-ochre-btn:hover {
+  background-color: #f5e4bd;
+}
+
+.wash-lavender {
+  background-color: #f3ebf8;
+  color: #4d2169;
+  border-color: #6f3b91;
+}
+
+.wash-parchment {
+  background-color: #f7f1e4;
+  color: #3b3229;
+  border-color: #594c3e;
+}
+
+/* Sketch border effects */
+.sketch-line {
+  height: 2px;
+  background-image: linear-gradient(90deg, #2b241e 70%, transparent 30%);
+  background-size: 8px 2px;
+}
+
+/* Custom Watercolor Scrollbars */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #0f172a;
+  background: #f2ebd9;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #334155;
-  border-radius: 3px;
+  background: #b8ab99;
+  border: 1.5px solid #2b241e;
+  border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #475569;
+  background: #948572;
 }

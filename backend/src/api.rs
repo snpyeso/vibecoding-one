@@ -1,17 +1,21 @@
 use crate::agent::AgentRunner;
 use crate::ai::{generate_requirement_ai, generate_task_from_requirement_ai};
 use crate::db::{self, DbPool};
-use crate::git::{get_git_status, GitStatusInfo};
+use crate::git::{
+    get_git_status, git_clone, git_fetch, git_pull, sync_repo, test_ssh_connection, GitStatusInfo,
+};
 use crate::masking::{mask_secret, resolve_secret};
 use crate::models::{
     ComposePromptRequest, ComposePromptResponse, CreateProjectRequest, CreatePromptRequest,
-    CreateRequirementRequest, CreateTaskRequest, GenerateRequirementRequest,
-    GenerateRequirementResponse, GenerateTaskRequest, GenerateTaskResponse, MaskedSettings,
-    Project, Prompt, ReorderPromptsRequest, Requirement, RunTaskRequest, Settings, Task,
-    TestConnectionRequest, TestConnectionResponse, UpdateProjectRequest, UpdatePromptRequest,
-    UpdateRequirementRequest, UpdateSettingsRequest, UpdateTaskRequest,
+    CreateRequirementRequest, CreateTagRequest, CreateTaskRequest, DevelopLog, GenerateRequirementRequest,
+    GenerateRequirementResponse, GenerateTaskRequest, GenerateTaskResponse, GitSyncResult,
+    MaskedSettings, Project, ProjectRepo, Prompt, ReorderPromptsRequest, Requirement,
+    RerunWithTagRequest, RunTaskRequest, Settings, Tag, Task, TestConnectionRequest,
+    TestConnectionResponse, TestReport, TestSshConnectionRequest,
+    TestSshConnectionResponse, UpdateProjectRequest, UpdatePromptRequest, UpdateRequirementRequest,
+    UpdateSettingsRequest, UpdateTagRequest, UpdateTaskRequest,
 };
-use crate::prompt::compose_prompt;
+use crate::prompt::compose_prompt_full;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -49,13 +53,23 @@ pub fn create_router(state: AppState) -> Router {
         // Settings
         .route("/api/settings", get(get_settings).post(update_settings))
         .route("/api/settings/test", post(test_connection))
-        // Projects
+        .route("/api/settings/test-ssh", post(test_ssh_connection_endpoint))
+        // Projects & Multi-Git Repos
         .route("/api/projects", get(list_projects).post(create_project))
         .route(
             "/api/projects/:id",
             get(get_project).put(update_project).delete(delete_project),
         )
+        .route("/api/projects/:id/repos", get(list_project_repos).post(create_project_repo))
         .route("/api/projects/:id/git/status", get(get_project_git_status))
+        .route("/api/projects/:id/git/sync", post(sync_project_git))
+        .route("/api/projects/:id/git/fetch", post(fetch_project_git))
+        .route("/api/projects/:id/git/pull", post(pull_project_git))
+        .route("/api/projects/:id/repos/:repo_id/git/status", get(get_project_repo_git_status))
+        .route("/api/projects/:id/repos/:repo_id/git/sync", post(sync_project_repo_git))
+        .route("/api/projects/:id/repos/:repo_id/git/fetch", post(fetch_project_repo_git))
+        .route("/api/projects/:id/repos/:repo_id/git/pull", post(pull_project_repo_git))
+        .route("/api/projects/:id/repos/:repo_id/git/clone", post(clone_project_repo_git))
         // Requirements
         .route(
             "/api/requirements",
@@ -77,6 +91,17 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/tasks/:id/run", post(run_task))
         .route("/api/tasks/:id/abort", post(abort_task))
         .route("/api/tasks/:id/executions", get(list_task_executions))
+        .route("/api/tasks/:id/develop-logs", get(list_task_develop_logs))
+        .route("/api/tasks/:id/latest-untested-develop-log", get(get_task_latest_untested_develop_log))
+        .route("/api/tasks/:id/test-reports", get(list_task_test_reports))
+        .route("/api/develop-logs/:id", get(get_develop_log_by_id))
+        .route("/api/test-reports/:id", get(get_test_report_by_id))
+        // Tags (Requirement, Task, Test tags)
+        .route("/api/tags", get(list_tags).post(create_tag))
+        .route("/api/tags/:id", get(get_tag).put(update_tag).delete(delete_tag))
+        .route("/api/tags/:id/close", put(close_tag))
+        .route("/api/tags/:id/reopen", put(reopen_tag))
+        .route("/api/tags/:id/rerun", post(rerun_with_tag))
         // Prompts (Project / Requirement / Task multi-prompts)
         .route("/api/prompts", get(list_prompts).post(create_prompt))
         .route("/api/prompts/reorder", put(reorder_prompts))
@@ -86,7 +111,9 @@ pub fn create_router(state: AppState) -> Router {
         )
         // AI Assistance (OpenAI / Gemini / Compatible HTTP API)
         .route("/api/ai/generate-requirement", post(ai_generate_requirement))
+        .route("/api/ai/split-requirement", post(ai_split_requirement))
         .route("/api/ai/generate-task", post(ai_generate_task))
+        .route("/api/ai/generate-tasks", post(ai_generate_tasks))
         // Executions & SSE
         .route("/api/executions/:id", get(get_execution))
         .route("/api/executions/:id/events", get(stream_execution_events))
@@ -101,9 +128,10 @@ pub fn create_router(state: AppState) -> Router {
 async fn health_check() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "status": "ok",
-        "app": "DevForge",
+        "app": "vibecoding one",
         "version": "0.1.0",
-        "pi_agent": "@earendil-works/pi-coding-agent"
+        "pi_agent": "@earendil-works/pi-coding-agent",
+        "execution_host": "local_deployment_host"
     }))
 }
 
@@ -130,6 +158,10 @@ fn to_masked_settings(s: &Settings) -> MaskedSettings {
 
         default_provider: s.default_provider.clone(),
         auto_commit: s.auto_commit,
+
+        ssh_key_path: s.ssh_key_path.clone(),
+        ssh_has_key_path: s.ssh_key_path.as_ref().map(|k| !k.trim().is_empty()).unwrap_or(false),
+        known_hosts_path: s.known_hosts_path.clone(),
     }
 }
 
@@ -144,6 +176,18 @@ async fn update_settings(
 ) -> Result<Json<MaskedSettings>, (StatusCode, String)> {
     let current = db::get_settings(&state.pool)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let resolve_opt_path = |sub: Option<String>, cur: Option<String>| match sub {
+        Some(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        None => cur,
+    };
 
     let new_settings = Settings {
         gemini_api_key: resolve_secret(payload.gemini_api_key.as_deref(), current.gemini_api_key.as_deref()),
@@ -161,6 +205,9 @@ async fn update_settings(
 
         default_provider: payload.default_provider.unwrap_or(current.default_provider),
         auto_commit: payload.auto_commit.unwrap_or(current.auto_commit),
+
+        ssh_key_path: resolve_opt_path(payload.ssh_key_path, current.ssh_key_path),
+        known_hosts_path: resolve_opt_path(payload.known_hosts_path, current.known_hosts_path),
     };
 
     db::update_settings(&state.pool, &new_settings)
@@ -169,11 +216,52 @@ async fn update_settings(
     Ok(Json(to_masked_settings(&new_settings)))
 }
 
+async fn test_ssh_connection_endpoint(
+    State(state): State<AppState>,
+    Json(payload): Json<TestSshConnectionRequest>,
+) -> Json<TestSshConnectionResponse> {
+    let mut settings = match db::get_settings(&state.pool) {
+        Ok(s) => s,
+        Err(e) => {
+            return Json(TestSshConnectionResponse {
+                success: false,
+                message: format!("无法读取设置: {}", e),
+                resolved_ssh_command: "ssh".to_string(),
+            });
+        }
+    };
+
+    if let Some(key) = payload.ssh_key_path {
+        if !key.trim().is_empty() {
+            settings.ssh_key_path = Some(key.trim().to_string());
+        }
+    }
+    if let Some(kh) = payload.known_hosts_path {
+        if !kh.trim().is_empty() {
+            settings.known_hosts_path = Some(kh.trim().to_string());
+        }
+    }
+
+    let target = payload.host.unwrap_or_else(|| "git@gitlab.com".to_string());
+    match test_ssh_connection(&target, &settings).await {
+        Ok((success, message, resolved_ssh_command)) => Json(TestSshConnectionResponse {
+            success,
+            message,
+            resolved_ssh_command,
+        }),
+        Err(e) => Json(TestSshConnectionResponse {
+            success: false,
+            message: e,
+            resolved_ssh_command: "ssh".to_string(),
+        }),
+    }
+}
+
 async fn test_connection(
     State(state): State<AppState>,
     Json(payload): Json<TestConnectionRequest>,
 ) -> Json<TestConnectionResponse> {
-    let settings = match db::get_settings(&state.pool) {
+    let mut settings = match db::get_settings(&state.pool) {
         Ok(s) => s,
         Err(e) => {
             return Json(TestConnectionResponse {
@@ -182,6 +270,24 @@ async fn test_connection(
             })
         }
     };
+
+    if payload.provider == "gitlab_ssh" || payload.provider == "ssh" {
+        if let Some(key) = payload.ssh_key_path {
+            if !key.trim().is_empty() {
+                settings.ssh_key_path = Some(key.trim().to_string());
+            }
+        }
+        if let Some(kh) = payload.known_hosts_path {
+            if !kh.trim().is_empty() {
+                settings.known_hosts_path = Some(kh.trim().to_string());
+            }
+        }
+        let target = payload.host.unwrap_or_else(|| "git@gitlab.com".to_string());
+        return match test_ssh_connection(&target, &settings).await {
+            Ok((success, message, _cmd)) => Json(TestConnectionResponse { success, message }),
+            Err(e) => Json(TestConnectionResponse { success: false, message: e }),
+        };
+    }
 
     let (api_key, base_url) = match payload.provider.as_str() {
         "gemini" => (
@@ -254,7 +360,7 @@ async fn test_connection(
 }
 
 // -----------------------------------------------------------------------------
-// Projects
+// Projects & Multi-Git Repos
 // -----------------------------------------------------------------------------
 async fn list_projects(State(state): State<AppState>) -> Result<Json<Vec<Project>>, (StatusCode, String)> {
     let projects = db::list_projects(&state.pool)
@@ -277,14 +383,52 @@ async fn create_project(
     Json(payload): Json<CreateProjectRequest>,
 ) -> Result<Json<Project>, (StatusCode, String)> {
     let now = Utc::now().to_rfc3339();
-    let working_dir = payload.working_dir.unwrap_or_else(|| "/workspace/vibecoding-one".to_string());
+    let project_id = format!("proj-{}", uuid::Uuid::new_v4());
+
+    let mut repos = Vec::new();
+    if let Some(repo_inputs) = payload.repos {
+        for (idx, r) in repo_inputs.into_iter().enumerate() {
+            repos.push(ProjectRepo {
+                id: r.id.unwrap_or_else(|| format!("repo-{}", uuid::Uuid::new_v4())),
+                project_id: project_id.clone(),
+                label: r.label,
+                git_url: r.git_url,
+                branch: r.branch.unwrap_or_else(|| "main".to_string()),
+                local_dir: r.local_dir,
+                is_default: r.is_default.unwrap_or(idx == 0),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            });
+        }
+    }
+
+    if repos.is_empty() {
+        let single_git = payload.git_url.unwrap_or_else(|| "https://github.com/snpyeso/vibecoding-one.git".to_string());
+        let single_dir = payload.working_dir.unwrap_or_else(|| "/workspace/vibecoding-one".to_string());
+        let single_branch = payload.branch.unwrap_or_else(|| "main".to_string());
+        repos.push(ProjectRepo {
+            id: format!("repo-{}", uuid::Uuid::new_v4()),
+            project_id: project_id.clone(),
+            label: "main".to_string(),
+            git_url: single_git,
+            branch: single_branch,
+            local_dir: single_dir,
+            is_default: true,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        });
+    }
+
+    let default_repo = repos.iter().find(|r| r.is_default).unwrap_or(&repos[0]);
+
     let project = Project {
-        id: format!("proj-{}", uuid::Uuid::new_v4()),
+        id: project_id,
         name: payload.name,
         description: payload.description.unwrap_or_default(),
-        git_url: payload.git_url,
-        working_dir,
-        branch: payload.branch.unwrap_or_else(|| "main".to_string()),
+        git_url: default_repo.git_url.clone(),
+        working_dir: default_repo.local_dir.clone(),
+        branch: default_repo.branch.clone(),
+        repos,
         status: "active".to_string(),
         created_at: now.clone(),
         updated_at: now,
@@ -305,25 +449,47 @@ async fn update_project(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "项目不存在".to_string()))?;
 
+    let now = Utc::now().to_rfc3339();
+
     if let Some(name) = payload.name {
         project.name = name;
     }
     if let Some(desc) = payload.description {
         project.description = desc;
     }
-    if let Some(git_url) = payload.git_url {
+    if let Some(status) = payload.status {
+        project.status = status;
+    }
+
+    if let Some(repo_inputs) = payload.repos {
+        let mut new_repos = Vec::new();
+        for (idx, r) in repo_inputs.into_iter().enumerate() {
+            new_repos.push(ProjectRepo {
+                id: r.id.unwrap_or_else(|| format!("repo-{}", uuid::Uuid::new_v4())),
+                project_id: project.id.clone(),
+                label: r.label,
+                git_url: r.git_url,
+                branch: r.branch.unwrap_or_else(|| "main".to_string()),
+                local_dir: r.local_dir,
+                is_default: r.is_default.unwrap_or(idx == 0),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            });
+        }
+        if !new_repos.is_empty() {
+            project.repos = new_repos;
+        }
+    } else if let Some(git_url) = payload.git_url {
         project.git_url = git_url;
     }
+
     if let Some(working_dir) = payload.working_dir {
         project.working_dir = working_dir;
     }
     if let Some(branch) = payload.branch {
         project.branch = branch;
     }
-    if let Some(status) = payload.status {
-        project.status = status;
-    }
-    project.updated_at = Utc::now().to_rfc3339();
+    project.updated_at = now;
 
     db::update_project(&state.pool, &project)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -344,6 +510,48 @@ async fn delete_project(
     }
 }
 
+async fn list_project_repos(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<ProjectRepo>>, (StatusCode, String)> {
+    let repos = db::list_project_repos(&state.pool, &id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(repos))
+}
+
+#[derive(Deserialize)]
+struct CreateRepoInput {
+    label: String,
+    git_url: String,
+    branch: Option<String>,
+    local_dir: String,
+    is_default: Option<bool>,
+}
+
+async fn create_project_repo(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(payload): Json<CreateRepoInput>,
+) -> Result<Json<ProjectRepo>, (StatusCode, String)> {
+    let now = Utc::now().to_rfc3339();
+    let repo = ProjectRepo {
+        id: format!("repo-{}", uuid::Uuid::new_v4()),
+        project_id: id,
+        label: payload.label,
+        git_url: payload.git_url,
+        branch: payload.branch.unwrap_or_else(|| "main".to_string()),
+        local_dir: payload.local_dir,
+        is_default: payload.is_default.unwrap_or(false),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+
+    db::insert_project_repo(&state.pool, &repo)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(repo))
+}
+
 async fn get_project_git_status(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -352,11 +560,237 @@ async fn get_project_git_status(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "项目不存在".to_string()))?;
 
-    let git_status = get_git_status(&project.working_dir)
+    let target_dir = project.repos.iter().find(|r| r.is_default).map(|r| r.local_dir.as_str())
+        .unwrap_or(project.working_dir.as_str());
+
+    let git_status = get_git_status(target_dir)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     Ok(Json(git_status))
+}
+
+async fn sync_project_git(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<GitSyncResult>>, (StatusCode, String)> {
+    let project = db::get_project(&state.pool, &id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "项目不存在".to_string()))?;
+
+    let settings = db::get_settings(&state.pool)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut results = Vec::new();
+    for repo in &project.repos {
+        let res = sync_repo(repo, &settings).await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        results.push(res);
+    }
+
+    Ok(Json(results))
+}
+
+async fn fetch_project_git(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<GitSyncResult>>, (StatusCode, String)> {
+    let project = db::get_project(&state.pool, &id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "项目不存在".to_string()))?;
+
+    let settings = db::get_settings(&state.pool)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut results = Vec::new();
+    for repo in &project.repos {
+        let fetch_res = git_fetch(&repo.local_dir, Some("origin"), &settings).await;
+        match fetch_res {
+            Ok(msg) => results.push(GitSyncResult {
+                repo_id: repo.id.clone(),
+                label: repo.label.clone(),
+                local_dir: repo.local_dir.clone(),
+                action: "fetched".to_string(),
+                message: msg,
+                success: true,
+            }),
+            Err(e) => results.push(GitSyncResult {
+                repo_id: repo.id.clone(),
+                label: repo.label.clone(),
+                local_dir: repo.local_dir.clone(),
+                action: "fetch_failed".to_string(),
+                message: e,
+                success: false,
+            }),
+        }
+    }
+
+    Ok(Json(results))
+}
+
+async fn pull_project_git(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<GitSyncResult>>, (StatusCode, String)> {
+    let project = db::get_project(&state.pool, &id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "项目不存在".to_string()))?;
+
+    let settings = db::get_settings(&state.pool)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut results = Vec::new();
+    for repo in &project.repos {
+        let pull_res = git_pull(&repo.local_dir, Some("origin"), Some(&repo.branch), &settings).await;
+        match pull_res {
+            Ok(msg) => results.push(GitSyncResult {
+                repo_id: repo.id.clone(),
+                label: repo.label.clone(),
+                local_dir: repo.local_dir.clone(),
+                action: "pulled".to_string(),
+                message: msg,
+                success: true,
+            }),
+            Err(e) => results.push(GitSyncResult {
+                repo_id: repo.id.clone(),
+                label: repo.label.clone(),
+                local_dir: repo.local_dir.clone(),
+                action: "pull_failed".to_string(),
+                message: e,
+                success: false,
+            }),
+        }
+    }
+
+    Ok(Json(results))
+}
+
+async fn get_project_repo_git_status(
+    State(state): State<AppState>,
+    Path((_proj_id, repo_id)): Path<(String, String)>,
+) -> Result<Json<GitStatusInfo>, (StatusCode, String)> {
+    let repo = db::get_project_repo(&state.pool, &repo_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "代码仓库不存在".to_string()))?;
+
+    let git_status = get_git_status(&repo.local_dir)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    Ok(Json(git_status))
+}
+
+async fn sync_project_repo_git(
+    State(state): State<AppState>,
+    Path((_proj_id, repo_id)): Path<(String, String)>,
+) -> Result<Json<GitSyncResult>, (StatusCode, String)> {
+    let repo = db::get_project_repo(&state.pool, &repo_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "代码仓库不存在".to_string()))?;
+
+    let settings = db::get_settings(&state.pool)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let res = sync_repo(&repo, &settings).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    Ok(Json(res))
+}
+
+async fn fetch_project_repo_git(
+    State(state): State<AppState>,
+    Path((_proj_id, repo_id)): Path<(String, String)>,
+) -> Result<Json<GitSyncResult>, (StatusCode, String)> {
+    let repo = db::get_project_repo(&state.pool, &repo_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "代码仓库不存在".to_string()))?;
+
+    let settings = db::get_settings(&state.pool)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let fetch_res = git_fetch(&repo.local_dir, Some("origin"), &settings).await;
+    match fetch_res {
+        Ok(msg) => Ok(Json(GitSyncResult {
+            repo_id: repo.id,
+            label: repo.label,
+            local_dir: repo.local_dir,
+            action: "fetched".to_string(),
+            message: msg,
+            success: true,
+        })),
+        Err(e) => Ok(Json(GitSyncResult {
+            repo_id: repo.id,
+            label: repo.label,
+            local_dir: repo.local_dir,
+            action: "fetch_failed".to_string(),
+            message: e,
+            success: false,
+        })),
+    }
+}
+
+async fn pull_project_repo_git(
+    State(state): State<AppState>,
+    Path((_proj_id, repo_id)): Path<(String, String)>,
+) -> Result<Json<GitSyncResult>, (StatusCode, String)> {
+    let repo = db::get_project_repo(&state.pool, &repo_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "代码仓库不存在".to_string()))?;
+
+    let settings = db::get_settings(&state.pool)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let pull_res = git_pull(&repo.local_dir, Some("origin"), Some(&repo.branch), &settings).await;
+    match pull_res {
+        Ok(msg) => Ok(Json(GitSyncResult {
+            repo_id: repo.id,
+            label: repo.label,
+            local_dir: repo.local_dir,
+            action: "pulled".to_string(),
+            message: msg,
+            success: true,
+        })),
+        Err(e) => Ok(Json(GitSyncResult {
+            repo_id: repo.id,
+            label: repo.label,
+            local_dir: repo.local_dir,
+            action: "pull_failed".to_string(),
+            message: e,
+            success: false,
+        })),
+    }
+}
+
+async fn clone_project_repo_git(
+    State(state): State<AppState>,
+    Path((_proj_id, repo_id)): Path<(String, String)>,
+) -> Result<Json<GitSyncResult>, (StatusCode, String)> {
+    let repo = db::get_project_repo(&state.pool, &repo_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "代码仓库不存在".to_string()))?;
+
+    let settings = db::get_settings(&state.pool)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let clone_res = git_clone(&repo.git_url, &repo.local_dir, Some(&repo.branch), &settings).await;
+    match clone_res {
+        Ok(msg) => Ok(Json(GitSyncResult {
+            repo_id: repo.id,
+            label: repo.label,
+            local_dir: repo.local_dir,
+            action: "cloned".to_string(),
+            message: msg,
+            success: true,
+        })),
+        Err(e) => Ok(Json(GitSyncResult {
+            repo_id: repo.id,
+            label: repo.label,
+            local_dir: repo.local_dir,
+            action: "clone_failed".to_string(),
+            message: e,
+            success: false,
+        })),
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -507,10 +941,30 @@ async fn create_task(
     };
     let task_prompts = Vec::new(); // Initially empty
 
+    let repo_ids = if let Some(ref rids) = payload.repo_ids {
+        rids.clone()
+    } else if let Some(ref rid) = payload.repo_id {
+        vec![rid.clone()]
+    } else {
+        project.repos.iter().map(|r| r.id.clone()).collect()
+    };
+
+    let target_repos: Vec<ProjectRepo> = project.repos.iter()
+        .filter(|r| repo_ids.contains(&r.id))
+        .cloned()
+        .collect();
+
+    let final_repos = if target_repos.is_empty() {
+        project.repos.clone()
+    } else {
+        target_repos
+    };
+
     let mut task = Task {
         id: format!("task-{}", uuid::Uuid::new_v4()),
         project_id: payload.project_id,
         requirement_id: payload.requirement_id,
+        repo_ids: if repo_ids.is_empty() { project.repos.iter().map(|r| r.id.clone()).collect() } else { repo_ids },
         title: payload.title,
         task_type: payload.task_type,
         description: payload.description,
@@ -521,15 +975,17 @@ async fn create_task(
         updated_at: now,
     };
 
-    // Auto compose prompt adhering strictly to prompt order: input -> task prompts -> req prompts -> project prompts
-    let prompt = compose_prompt(
+    // Auto compose prompt adhering strictly to prompt order: input -> task prompts -> req prompts -> project prompts (multi-git)
+    let prompt = compose_prompt_full(
         task.user_input.as_deref(),
+        None,
         &task,
         &task_prompts,
         requirement.as_ref(),
         &req_prompts,
         &project,
         &proj_prompts,
+        &final_repos,
     );
     task.composed_prompt = Some(prompt);
 
@@ -553,6 +1009,11 @@ async fn update_task(
     }
     if let Some(rid) = payload.requirement_id {
         task.requirement_id = if rid.trim().is_empty() { None } else { Some(rid) };
+    }
+    if let Some(rids) = payload.repo_ids {
+        task.repo_ids = rids;
+    } else if let Some(rep_id) = payload.repo_id {
+        task.repo_ids = if rep_id.trim().is_empty() { Vec::new() } else { vec![rep_id] };
     }
     if let Some(tt) = payload.task_type {
         task.task_type = tt;
@@ -620,14 +1081,37 @@ async fn compose_task_prompt(
     let task_prompts = db::list_prompts_for_owner(&state.pool, "task", &task.id)
         .unwrap_or_default();
 
-    let prompt = compose_prompt(
+    let target_repo_ids = payload.repo_ids.unwrap_or_else(|| {
+        if let Some(ref rid) = payload.repo_id {
+            vec![rid.clone()]
+        } else if !task.repo_ids.is_empty() {
+            task.repo_ids.clone()
+        } else {
+            project.repos.iter().map(|r| r.id.clone()).collect()
+        }
+    });
+
+    let target_repos: Vec<ProjectRepo> = project.repos.iter()
+        .filter(|r| target_repo_ids.contains(&r.id))
+        .cloned()
+        .collect();
+
+    let final_repos = if target_repos.is_empty() {
+        project.repos.clone()
+    } else {
+        target_repos
+    };
+
+    let prompt = compose_prompt_full(
         payload.user_input.as_deref(),
+        payload.carrying_tag.as_deref(),
         &task,
         &task_prompts,
         requirement.as_ref(),
         &req_prompts,
         &project,
         &proj_prompts,
+        &final_repos,
     );
 
     let should_persist = payload.persist.unwrap_or(true);
@@ -635,6 +1119,9 @@ async fn compose_task_prompt(
         task.composed_prompt = Some(prompt.clone());
         if let Some(ui) = payload.user_input {
             task.user_input = Some(ui);
+        }
+        if !target_repo_ids.is_empty() {
+            task.repo_ids = target_repo_ids;
         }
         task.updated_at = Utc::now().to_rfc3339();
         let _ = db::update_task(&state.pool, &task);
@@ -685,15 +1172,84 @@ async fn run_task(
     let task_prompts = db::list_prompts_for_owner(&state.pool, "task", &task.id)
         .unwrap_or_default();
 
-    // Compose prompt according to the strict order: input -> task prompts -> req prompts -> project prompts
-    let prompt = compose_prompt(
-        payload.user_input.as_deref().or(task.user_input.as_deref()),
+    let target_repo_ids = payload.repo_ids.unwrap_or_else(|| {
+        if let Some(ref rid) = payload.repo_id {
+            vec![rid.clone()]
+        } else if !task.repo_ids.is_empty() {
+            task.repo_ids.clone()
+        } else {
+            project.repos.iter().map(|r| r.id.clone()).collect()
+        }
+    });
+
+    let target_repos: Vec<ProjectRepo> = project.repos.iter()
+        .filter(|r| target_repo_ids.contains(&r.id))
+        .cloned()
+        .collect();
+
+    let final_repos = if target_repos.is_empty() {
+        project.repos.clone()
+    } else {
+        target_repos
+    };
+
+    let task_kind = payload.task_type.clone().unwrap_or_else(|| task.task_type.clone());
+    let is_test = task_kind == "test";
+
+    let tested_develop_log = if is_test {
+        let log_res = if let Some(ref d_id) = payload.tested_develop_log_id {
+            db::get_develop_log(&state.pool, d_id)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        } else {
+            db::get_latest_untested_develop_log(&state.pool, &task.id)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        };
+
+        if log_res.is_none() && payload.force != Some(true) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "当前任务暂无未测试的开发记录。请先点击「🌿 开发」生成代码改动与验证清单后再执行测试。".to_string(),
+            ));
+        }
+        log_res
+    } else {
+        None
+    };
+
+    // Compose prompt according to the strict order: input -> task prompts -> req prompts -> project prompts (multi-git)
+    let effective_input = if is_test {
+        if let Some(ref dev_log) = tested_develop_log {
+            let checklist_str = if !dev_log.checklist.is_empty() {
+                dev_log.checklist.iter().map(|c| format!("- [ ] {}", c)).collect::<Vec<_>>().join("\n")
+            } else {
+                "- [ ] 验证代码改动与核心功能正常运行\n- [ ] 运行自动化测试套件确保无回归".to_string()
+            };
+
+            format!(
+                "【针对最新开发记录进行验证测试】\n关联开发记录 ID: {}\n开发完成时间: {}\n关键改动信息概要:\n{}\n\n需要验证的验收清单:\n{}\n\n附加测试指令:\n{}",
+                dev_log.id,
+                dev_log.created_at,
+                dev_log.summary,
+                checklist_str,
+                payload.user_input.as_deref().unwrap_or("执行自动化测试套件与规范验证")
+            )
+        } else {
+            payload.user_input.as_deref().unwrap_or("执行自动化测试套件与规范验证").to_string()
+        }
+    } else {
+        payload.user_input.as_deref().or(task.user_input.as_deref()).unwrap_or("").to_string()
+    };
+
+    let prompt = compose_prompt_full(
+        if effective_input.trim().is_empty() { None } else { Some(&effective_input) },
+        payload.carrying_tag.as_deref(),
         &task,
         &task_prompts,
         requirement.as_ref(),
         &req_prompts,
         &project,
         &proj_prompts,
+        &final_repos,
     );
 
     // Persist composed prompt to task
@@ -701,26 +1257,83 @@ async fn run_task(
     if let Some(ui) = payload.user_input.clone() {
         task.user_input = Some(ui);
     }
+    if !target_repo_ids.is_empty() {
+        task.repo_ids = target_repo_ids;
+    }
     task.updated_at = Utc::now().to_rfc3339();
     let _ = db::update_task(&state.pool, &task);
+
+    let tested_dev_log_id = tested_develop_log.as_ref().map(|d| d.id.clone());
 
     let execution_id = state
         .runner
         .run_task(
             task,
-            project.working_dir,
+            final_repos,
+            project.working_dir.clone(),
             prompt,
             settings,
             payload.provider,
             payload.model,
+            Some(task_kind.clone()),
+            tested_dev_log_id.clone(),
         )
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     Ok(Json(serde_json::json!({
         "success": true,
-        "execution_id": execution_id
+        "execution_id": execution_id,
+        "task_type": task_kind,
+        "tested_develop_log_id": tested_dev_log_id
     })))
+}
+
+async fn list_task_develop_logs(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<DevelopLog>>, (StatusCode, String)> {
+    let logs = db::list_develop_logs(&state.pool, &id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(logs))
+}
+
+async fn get_task_latest_untested_develop_log(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Option<DevelopLog>>, (StatusCode, String)> {
+    let log_opt = db::get_latest_untested_develop_log(&state.pool, &id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(log_opt))
+}
+
+async fn get_develop_log_by_id(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<DevelopLog>, (StatusCode, String)> {
+    let log = db::get_develop_log(&state.pool, &id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "开发记录不存在".to_string()))?;
+    Ok(Json(log))
+}
+
+async fn list_task_test_reports(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<TestReport>>, (StatusCode, String)> {
+    let reports = db::list_test_reports(&state.pool, &id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(reports))
+}
+
+async fn get_test_report_by_id(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<TestReport>, (StatusCode, String)> {
+    let report = db::get_test_report(&state.pool, &id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "测试报告不存在".to_string()))?;
+    Ok(Json(report))
 }
 
 async fn abort_task(
@@ -738,6 +1351,480 @@ async fn list_task_executions(
     let executions = db::list_task_executions(&state.pool, &id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(executions))
+}
+
+// -----------------------------------------------------------------------------
+// Tags (Requirement, Task, Test tags)
+// -----------------------------------------------------------------------------
+#[derive(Deserialize)]
+struct ListTagsQuery {
+    target_type: Option<String>,
+    target_id: Option<String>,
+    status: Option<String>,
+}
+
+async fn list_tags(
+    State(state): State<AppState>,
+    Query(query): Query<ListTagsQuery>,
+) -> Result<Json<Vec<Tag>>, (StatusCode, String)> {
+    let tags = db::list_tags(
+        &state.pool,
+        query.target_type.as_deref(),
+        query.target_id.as_deref(),
+        query.status.as_deref(),
+    )
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(tags))
+}
+
+async fn get_tag(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Tag>, (StatusCode, String)> {
+    let tag = db::get_tag(&state.pool, &id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "标签不存在".to_string()))?;
+    Ok(Json(tag))
+}
+
+async fn create_tag(
+    State(state): State<AppState>,
+    Json(payload): Json<CreateTagRequest>,
+) -> Result<Json<Tag>, (StatusCode, String)> {
+    if payload.name.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "标签名称不能为空".to_string()));
+    }
+    let target_type = payload.target_type.trim();
+    if target_type != "requirement" && target_type != "task" && target_type != "test" {
+        return Err((StatusCode::BAD_REQUEST, "不支持的目标标签类型".to_string()));
+    }
+    let now = Utc::now().to_rfc3339();
+    let tag = Tag {
+        id: format!("tag-{}", uuid::Uuid::new_v4()),
+        target_type: target_type.to_string(),
+        target_id: payload.target_id,
+        name: payload.name.trim().to_string(),
+        color: payload.color.unwrap_or_else(|| "indigo".to_string()),
+        status: "open".to_string(),
+        created_by: payload.created_by.unwrap_or_else(|| "User".to_string()),
+        created_at: now,
+        closed_at: None,
+    };
+
+    db::insert_tag(&state.pool, &tag)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(tag))
+}
+
+async fn update_tag(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(payload): Json<UpdateTagRequest>,
+) -> Result<Json<Tag>, (StatusCode, String)> {
+    let mut tag = db::get_tag(&state.pool, &id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "标签不存在".to_string()))?;
+
+    if let Some(n) = payload.name {
+        tag.name = n;
+    }
+    if let Some(c) = payload.color {
+        tag.color = c;
+    }
+    if let Some(s) = payload.status {
+        tag.status = s;
+    }
+    if payload.closed_at.is_some() {
+        tag.closed_at = payload.closed_at;
+    }
+
+    db::update_tag(&state.pool, &tag)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(tag))
+}
+
+async fn close_tag(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Tag>, (StatusCode, String)> {
+    db::close_tag(&state.pool, &id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let tag = db::get_tag(&state.pool, &id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "标签不存在".to_string()))?;
+
+    Ok(Json(tag))
+}
+
+async fn reopen_tag(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Tag>, (StatusCode, String)> {
+    db::reopen_tag(&state.pool, &id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let tag = db::get_tag(&state.pool, &id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "标签不存在".to_string()))?;
+
+    Ok(Json(tag))
+}
+
+async fn delete_tag(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let deleted = db::delete_tag(&state.pool, &id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if deleted {
+        Ok(Json(serde_json::json!({ "success": true })))
+    } else {
+        Err((StatusCode::NOT_FOUND, "标签不存在".to_string()))
+    }
+}
+
+async fn rerun_with_tag(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(payload): Json<RerunWithTagRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let tag = db::get_tag(&state.pool, &id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "标签不存在".to_string()))?;
+
+    let tag_name = payload.tag_name.unwrap_or(tag.name);
+
+    match tag.target_type.as_str() {
+        "task" => {
+            let task = db::get_task(&state.pool, &tag.target_id)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .ok_or((StatusCode::NOT_FOUND, "目标任务不存在".to_string()))?;
+
+            let project = db::get_project(&state.pool, &task.project_id)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .ok_or((StatusCode::BAD_REQUEST, "关联项目不存在".to_string()))?;
+
+            let requirement = if let Some(ref rid) = task.requirement_id {
+                db::get_requirement(&state.pool, rid).ok().flatten()
+            } else {
+                None
+            };
+
+            let settings = db::get_settings(&state.pool)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+            let proj_prompts = db::list_prompts_for_owner(&state.pool, "project", &project.id).unwrap_or_default();
+            let req_prompts = if let Some(ref req) = requirement {
+                db::list_prompts_for_owner(&state.pool, "requirement", &req.id).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let task_prompts = db::list_prompts_for_owner(&state.pool, "task", &task.id).unwrap_or_default();
+
+            let target_repo_ids = payload.repo_ids.unwrap_or_else(|| {
+                if let Some(ref rid) = payload.repo_id {
+                    vec![rid.clone()]
+                } else if !task.repo_ids.is_empty() {
+                    task.repo_ids.clone()
+                } else {
+                    project.repos.iter().map(|r| r.id.clone()).collect()
+                }
+            });
+
+            let target_repos: Vec<ProjectRepo> = project.repos.iter()
+                .filter(|r| target_repo_ids.contains(&r.id))
+                .cloned()
+                .collect();
+
+            let final_repos = if target_repos.is_empty() {
+                project.repos.clone()
+            } else {
+                target_repos
+            };
+
+            let prompt = compose_prompt_full(
+                payload.user_input.as_deref().or(task.user_input.as_deref()),
+                Some(&tag_name),
+                &task,
+                &task_prompts,
+                requirement.as_ref(),
+                &req_prompts,
+                &project,
+                &proj_prompts,
+                &final_repos,
+            );
+
+            let mut updated_task = task.clone();
+            updated_task.composed_prompt = Some(prompt.clone());
+            if let Some(ui) = payload.user_input.clone() {
+                updated_task.user_input = Some(ui);
+            }
+            if !target_repo_ids.is_empty() {
+                updated_task.repo_ids = target_repo_ids;
+            }
+            updated_task.updated_at = Utc::now().to_rfc3339();
+            let _ = db::update_task(&state.pool, &updated_task);
+
+            let is_test = task.task_type == "test";
+            let tested_dev_log_id = if is_test {
+                db::get_latest_untested_develop_log(&state.pool, &task.id)
+                    .ok()
+                    .flatten()
+                    .map(|d| d.id)
+            } else {
+                None
+            };
+
+            let execution_id = state
+                .runner
+                .run_task(
+                    updated_task,
+                    final_repos,
+                    project.working_dir.clone(),
+                    prompt,
+                    settings,
+                    payload.provider,
+                    payload.model,
+                    Some(task.task_type.clone()),
+                    tested_dev_log_id,
+                )
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+            Ok(Json(serde_json::json!({
+                "success": true,
+                "execution_id": execution_id,
+                "carrying_tag": tag_name,
+                "task_id": task.id
+            })))
+        }
+        "requirement" => {
+            // Find an existing task or create a test/develop task under this requirement
+            let req = db::get_requirement(&state.pool, &tag.target_id)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .ok_or((StatusCode::NOT_FOUND, "目标需求不存在".to_string()))?;
+
+            let project = db::get_project(&state.pool, &req.project_id)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .ok_or((StatusCode::BAD_REQUEST, "关联项目不存在".to_string()))?;
+
+            let existing_tasks = db::list_tasks(&state.pool, Some(&project.id), Some(&req.id))
+                .unwrap_or_default();
+
+            let task_to_run = if let Some(t) = existing_tasks.first() {
+                t.clone()
+            } else {
+                let now = Utc::now().to_rfc3339();
+                let default_repos = project.repos.iter().map(|r| r.id.clone()).collect();
+                let new_task = Task {
+                    id: format!("task-{}", uuid::Uuid::new_v4()),
+                    project_id: project.id.clone(),
+                    requirement_id: Some(req.id.clone()),
+                    repo_ids: payload.repo_ids.clone().unwrap_or_else(|| payload.repo_id.clone().map(|r| vec![r]).unwrap_or(default_repos)),
+                    title: format!("重跑需求验证 [{}]", tag_name),
+                    task_type: "develop".to_string(),
+                    description: format!("携带标签 [{}] 重新运行需求规格落地与验证。", tag_name),
+                    user_input: payload.user_input.clone(),
+                    status: "pending".to_string(),
+                    composed_prompt: None,
+                    created_at: now.clone(),
+                    updated_at: now,
+                };
+                db::insert_task(&state.pool, &new_task)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                new_task
+            };
+
+            let settings = db::get_settings(&state.pool)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+            let proj_prompts = db::list_prompts_for_owner(&state.pool, "project", &project.id).unwrap_or_default();
+            let req_prompts = db::list_prompts_for_owner(&state.pool, "requirement", &req.id).unwrap_or_default();
+            let task_prompts = db::list_prompts_for_owner(&state.pool, "task", &task_to_run.id).unwrap_or_default();
+
+            let target_repo_ids = payload.repo_ids.unwrap_or_else(|| {
+                if let Some(ref rid) = payload.repo_id {
+                    vec![rid.clone()]
+                } else if !task_to_run.repo_ids.is_empty() {
+                    task_to_run.repo_ids.clone()
+                } else {
+                    project.repos.iter().map(|r| r.id.clone()).collect()
+                }
+            });
+
+            let target_repos: Vec<ProjectRepo> = project.repos.iter()
+                .filter(|r| target_repo_ids.contains(&r.id))
+                .cloned()
+                .collect();
+
+            let final_repos = if target_repos.is_empty() {
+                project.repos.clone()
+            } else {
+                target_repos
+            };
+
+            let prompt = compose_prompt_full(
+                payload.user_input.as_deref().or(task_to_run.user_input.as_deref()),
+                Some(&tag_name),
+                &task_to_run,
+                &task_prompts,
+                Some(&req),
+                &req_prompts,
+                &project,
+                &proj_prompts,
+                &final_repos,
+            );
+
+            let mut updated_task = task_to_run.clone();
+            updated_task.composed_prompt = Some(prompt.clone());
+            if !target_repo_ids.is_empty() {
+                updated_task.repo_ids = target_repo_ids;
+            }
+            updated_task.updated_at = Utc::now().to_rfc3339();
+            let _ = db::update_task(&state.pool, &updated_task);
+
+            let execution_id = state
+                .runner
+                .run_task(
+                    updated_task,
+                    final_repos,
+                    project.working_dir.clone(),
+                    prompt,
+                    settings,
+                    payload.provider,
+                    payload.model,
+                    Some(task_to_run.task_type.clone()),
+                    None,
+                )
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+            Ok(Json(serde_json::json!({
+                "success": true,
+                "execution_id": execution_id,
+                "carrying_tag": tag_name,
+                "task_id": task_to_run.id
+            })))
+        }
+        "test" => {
+            let task = if let Ok(Some(t)) = db::get_task(&state.pool, &tag.target_id) {
+                t
+            } else if let Ok(Some(exec)) = db::get_task_execution(&state.pool, &tag.target_id) {
+                db::get_task(&state.pool, &exec.task_id)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                    .ok_or((StatusCode::NOT_FOUND, "测试关联的目标任务不存在".to_string()))?
+            } else {
+                return Err((StatusCode::NOT_FOUND, "目标测试关联任务不存在".to_string()));
+            };
+
+            let project = db::get_project(&state.pool, &task.project_id)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .ok_or((StatusCode::BAD_REQUEST, "关联项目不存在".to_string()))?;
+
+            let requirement = if let Some(ref rid) = task.requirement_id {
+                db::get_requirement(&state.pool, rid).ok().flatten()
+            } else {
+                None
+            };
+
+            let settings = db::get_settings(&state.pool)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+            let proj_prompts = db::list_prompts_for_owner(&state.pool, "project", &project.id).unwrap_or_default();
+            let req_prompts = if let Some(ref req) = requirement {
+                db::list_prompts_for_owner(&state.pool, "requirement", &req.id).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let task_prompts = db::list_prompts_for_owner(&state.pool, "task", &task.id).unwrap_or_default();
+
+            let target_repo_ids = payload.repo_ids.unwrap_or_else(|| {
+                if let Some(ref rid) = payload.repo_id {
+                    vec![rid.clone()]
+                } else if !task.repo_ids.is_empty() {
+                    task.repo_ids.clone()
+                } else {
+                    project.repos.iter().map(|r| r.id.clone()).collect()
+                }
+            });
+
+            let target_repos: Vec<ProjectRepo> = project.repos.iter()
+                .filter(|r| target_repo_ids.contains(&r.id))
+                .cloned()
+                .collect();
+
+            let final_repos = if target_repos.is_empty() {
+                project.repos.clone()
+            } else {
+                target_repos
+            };
+
+            let base_input = payload.user_input.as_deref()
+                .or(task.user_input.as_deref())
+                .unwrap_or("请执行当前工程自动化测试套件与规范验证。");
+
+            let test_input = if base_input.contains("【自动化测试模式】") {
+                base_input.to_string()
+            } else {
+                format!("【自动化测试模式】针对代码改动在宿主机工作目录运行测试套件与规范验证:\n{}", base_input)
+            };
+
+            let prompt = compose_prompt_full(
+                Some(&test_input),
+                Some(&tag_name),
+                &task,
+                &task_prompts,
+                requirement.as_ref(),
+                &req_prompts,
+                &project,
+                &proj_prompts,
+                &final_repos,
+            );
+
+            let mut updated_task = task.clone();
+            updated_task.composed_prompt = Some(prompt.clone());
+            if let Some(ui) = payload.user_input.clone() {
+                updated_task.user_input = Some(ui);
+            }
+            if !target_repo_ids.is_empty() {
+                updated_task.repo_ids = target_repo_ids;
+            }
+            updated_task.updated_at = Utc::now().to_rfc3339();
+            let _ = db::update_task(&state.pool, &updated_task);
+
+            let tested_dev_log_id = db::get_latest_untested_develop_log(&state.pool, &task.id)
+                .ok()
+                .flatten()
+                .map(|d| d.id);
+
+            let execution_id = state
+                .runner
+                .run_task(
+                    updated_task,
+                    final_repos,
+                    project.working_dir.clone(),
+                    prompt,
+                    settings,
+                    payload.provider,
+                    payload.model,
+                    Some("test".to_string()),
+                    tested_dev_log_id,
+                )
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+            Ok(Json(serde_json::json!({
+                "success": true,
+                "execution_id": execution_id,
+                "carrying_tag": tag_name,
+                "task_id": task.id
+            })))
+        }
+        _ => Err((StatusCode::BAD_REQUEST, "不支持的目标标签类型".to_string())),
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -872,6 +1959,61 @@ async fn ai_generate_requirement(
     Ok(Json(res))
 }
 
+async fn ai_split_requirement(
+    State(state): State<AppState>,
+    Json(payload): Json<crate::models::SplitRequirementRequest>,
+) -> Result<Json<Vec<Requirement>>, (StatusCode, String)> {
+    let project = db::get_project(&state.pool, &payload.project_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::BAD_REQUEST, "关联项目不存在".to_string()))?;
+
+    let requirement = db::get_requirement(&state.pool, &payload.requirement_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "需求不存在".to_string()))?;
+
+    let settings = db::get_settings(&state.pool)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let sub_reqs = crate::ai::split_requirement_ai(&settings, &requirement, &project, payload.prompt.as_deref())
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let mut created_reqs = Vec::new();
+    let now = Utc::now().to_rfc3339();
+
+    for r in sub_reqs {
+        let req = Requirement {
+            id: format!("req-{}", uuid::Uuid::new_v4()),
+            project_id: project.id.clone(),
+            title: r.title,
+            content: r.content,
+            priority: r.priority,
+            status: "pending".to_string(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        db::insert_requirement(&state.pool, &req)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+        for (idx, sp) in r.sample_prompts.into_iter().enumerate() {
+            let p = Prompt {
+                id: format!("prompt-{}", uuid::Uuid::new_v4()),
+                owner_type: "requirement".to_string(),
+                owner_id: req.id.clone(),
+                sort_order: idx as i64,
+                content: sp,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            };
+            let _ = db::insert_prompt(&state.pool, &p);
+        }
+
+        created_reqs.push(req);
+    }
+
+    Ok(Json(created_reqs))
+}
+
 async fn ai_generate_task(
     State(state): State<AppState>,
     Json(payload): Json<GenerateTaskRequest>,
@@ -895,6 +2037,96 @@ async fn ai_generate_task(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     Ok(Json(res))
+}
+
+async fn ai_generate_tasks(
+    State(state): State<AppState>,
+    Json(payload): Json<crate::models::GenerateTasksRequest>,
+) -> Result<Json<Vec<Task>>, (StatusCode, String)> {
+    let project = db::get_project(&state.pool, &payload.project_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::BAD_REQUEST, "关联项目不存在".to_string()))?;
+
+    let requirement = db::get_requirement(&state.pool, &payload.requirement_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, "需求不存在".to_string()))?;
+
+    let settings = db::get_settings(&state.pool)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let generated_tasks = crate::ai::generate_tasks_from_requirement_ai(
+        &settings,
+        Some(&requirement),
+        &project,
+        payload.prompt.as_deref(),
+    )
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let proj_prompts = db::list_prompts_for_owner(&state.pool, "project", &project.id).unwrap_or_default();
+    let req_prompts = db::list_prompts_for_owner(&state.pool, "requirement", &requirement.id).unwrap_or_default();
+
+    let mut created_tasks = Vec::new();
+    let now = Utc::now().to_rfc3339();
+
+    for t_data in generated_tasks {
+        let repo_ids = t_data.repo_ids.unwrap_or_else(|| project.repos.iter().map(|r| r.id.clone()).collect());
+        let target_repos: Vec<ProjectRepo> = project.repos.iter()
+            .filter(|r| repo_ids.contains(&r.id))
+            .cloned()
+            .collect();
+        let final_repos = if target_repos.is_empty() { project.repos.clone() } else { target_repos };
+
+        let mut task = Task {
+            id: format!("task-{}", uuid::Uuid::new_v4()),
+            project_id: project.id.clone(),
+            requirement_id: Some(requirement.id.clone()),
+            repo_ids,
+            title: t_data.title,
+            task_type: t_data.task_type,
+            description: t_data.description,
+            user_input: t_data.user_input,
+            status: "pending".to_string(),
+            composed_prompt: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+
+        let mut task_prompts = Vec::new();
+        for (idx, sp) in t_data.sample_prompts.into_iter().enumerate() {
+            let p = Prompt {
+                id: format!("prompt-{}", uuid::Uuid::new_v4()),
+                owner_type: "task".to_string(),
+                owner_id: task.id.clone(),
+                sort_order: idx as i64,
+                content: sp,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            };
+            let _ = db::insert_prompt(&state.pool, &p);
+            task_prompts.push(p);
+        }
+
+        let prompt = compose_prompt_full(
+            task.user_input.as_deref(),
+            None,
+            &task,
+            &task_prompts,
+            Some(&requirement),
+            &req_prompts,
+            &project,
+            &proj_prompts,
+            &final_repos,
+        );
+        task.composed_prompt = Some(prompt);
+
+        db::insert_task(&state.pool, &task)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+        created_tasks.push(task);
+    }
+
+    Ok(Json(created_tasks))
 }
 
 // -----------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-# DevForge 智能敏捷研发工作台
+# vibecoding one - Agile AI Engineering Cockpit
 
 [![Rust](https://img.shields.io/badge/Rust-1.85+-orange.svg)](https://www.rust-lang.org/)
 [![Vue3](https://img.shields.io/badge/Vue-3.5-brightgreen.svg)](https://vuejs.org/)
@@ -6,147 +6,335 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-blue.svg)](https://www.typescriptlang.org/)
 [![SQLite](https://img.shields.io/badge/SQLite-3-lightgrey.svg)](https://www.sqlite.org/)
 [![Pi Agent](https://img.shields.io/badge/Pi%20Agent-RPC%20v0.74+-emerald.svg)](https://pi.dev)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-DevForge 是一套面向 AI 原生软件工程的敏捷研发工作台，采用 **Vue 3 + Vite + TypeScript** 现代化中文前端与 **Rust (Axum) + SQLite** 高性能后端，深度集成官方 **Pi Coding Agent (`pi.dev` / `@earendil-works/pi-coding-agent`)** RPC 协议与工具链调度。
+**vibecoding one** is an AI-native agile software development cockpit Powered by **Vue 3 + Vite + TypeScript** on the frontend and **Rust (Axum) + SQLite** on the backend, it deeply integrates the official **Pi Coding Agent (`pi.dev` / `@earendil-works/pi-coding-agent`)** RPC protocol running directly on your deployment host.
+
+**[English Documentation (README.md)](README.md)** | **[中文说明文档 (README.zh.md)](README.zh.md)**
 
 ---
 
-## 🌟 核心特性与架构规范
+## 🎨 Screenshots & System Architecture
 
-### 1. 严格四级提示词装配流水线 (Prompt Pipeline)
-DevForge 在组装给 Pi Coding Agent 的提示词时，严格遵循以下四级递进顺序：
-1. **附加输入 (`input`)**：用户追加的即时指令、额外算法约束或运行时参数，置于最顶层。
-2. **任务目标 (`task`)**：当前任务类型（研发 `develop` / 测试 `test`）、标题与详细实现说明。
-3. **所属需求 (`requirement`)**：业务规格说明、验收准则与技术指标。
-4. **项目上下文 (`project`)**：Git 仓库地址、工作目录、分支与工程全局背景。
+### 1. Cockpit Home Overview (研发驾驶舱主页全貌)
+![Cockpit Home](docs/screenshots/01-cockpit-home.png)
 
-所有生成的组合提示词均自动持久化存储至 SQLite 数据库 (`tasks.composed_prompt`)，并在前端与后端单元测试中提供严格的顺序断言校验：
+### 2. Engineering Info Tree & Multi-Git Repos (工程信息树 / 点项目看需求列表)
+![Project View](docs/screenshots/02-project-view.png)
+
+### 3. Requirement Specifications & AI Decomposition (需求规格看板 / 点需求看任务)
+![Requirement View](docs/screenshots/03-requirement-view.png)
+
+### 4. Agile Task Tree & Two-Button Driver (敏捷任务树 / 开发与测试)
+![Task Tree](docs/screenshots/04-task-tree.png)
+
+### 5. Prompt Editor & 4-Stage Inheritance Pipeline (提示词编辑器 / 四级提示词装配)
+![Prompt Editor](docs/screenshots/05-prompt-editor.png)
+
+### 6. Test Tags System & Rectification Tagging (测试标签 / 整改点一键打标)
+![Test Tags](docs/screenshots/06-test-tags.png)
+
+### 7. Cockpit Settings & Server-Side Key Masking (设置 / 密钥脱敏与GitLab SSH)
+![Settings](docs/screenshots/07-settings.png)
+
+### 8. Historical Audit & Bottom Archive Retention (底部归档记录)
+![Archive Tags](docs/screenshots/08-archive-tags.png)
+
+---
+
+## 🌟 Core Features & Architecture
+
+### 1. Multi-Git Architecture per Project
+- **Replaces Single `git_url`**: Each project supports multiple Git repositories (e.g. `frontend`, `backend`, `docs`, etc.).
+- **Rich Repository Metadata**: Each repo has its own label, remote `git_url`, active `branch`, and host machine `local_dir`.
+- **Targeted Task Execution**: Develop and test tasks can be dispatched to specific target repositories. Pi Coding Agent operates directly in the corresponding local directory.
+
+### 2. Pi RPC on Current Deployment Host (Not Cloud)
+- **Local Host Execution**: The Pi Coding Agent RPC process (`pi --mode rpc`) **runs directly on the deployment machine (the app host)** where vibecoding-one backend is running, not in an external cloud sandbox.
+- **Built-in Toolchain Scheduling**: Automatically manages standard tools via JSONL streaming:
+  - `read`: Read source files and context in local repo directories;
+  - `write`: Create and overwrite source code files locally;
+  - `edit`: Apply precise code modifications using pattern matching without custom diff scripts;
+  - `bash`: Run compilation and automated test suites directly in the host directories.
+- **Real-Time Streaming**: Server-Sent Events (SSE) stream agent thinking processes, tool call arguments, and command outputs directly to the UI.
+
+### 3. Tags System on Requirement, Task, and Test
+- **Anyone Can Tag**: Developers, testers, and reviewers can create tags on any requirement, task, or test (e.g. `#regression`, `#bug:auth`, `#v1.1-release`).
+- **Open Tags Rerun**: Open tags are displayed on active cards. Clicking **"🚀 Rerun with Tag"** immediately launches Pi Agent with the tag carried into top-level prompt context.
+- **Closed Tags Bottom Records**: Once closed, tags are moved out of the active header and archived **strictly as bottom audit records on that requirement/task page**, keeping the workspace clean while preserving full traceability.
+
+### 4. Strict 4-Stage Prompt Pipeline
+Prompts assembled for Pi Coding Agent strictly enforce the 4-stage hierarchy:
+1. **User Input (`input`)**: User instructions and carrying tags (`【携带标签重跑】Tag: ...`) at the top level.
+2. **Task Details & Prompts (`task`)**: Task type (🌿 `develop` / 🧪 `test`), target repository, title, and description.
+3. **Requirement Specifications (`requirement`)**: Business specifications, acceptance criteria, and requirement prompts.
+4. **Project Context (`project`)**: Multi-Git repository directory mappings and global engineering standards.
+
+Order assertion:
 $$\text{Index}(\text{input}) < \text{Index}(\text{task}) < \text{Index}(\text{requirement}) < \text{Index}(\text{project})$$
 
-### 2. 服务端 API 密钥安全脱敏 (Server-Side Masking)
-- 支持 **Google Gemini**、**OpenAI** 以及 **OpenAI 兼容协议 (DeepSeek, Ollama, vLLM 等)**。
-- 密钥在服务端安全持久化存储，前端获取设置时自动返回脱敏占位符（如 `sk-proj-****abcd`、`AIzaSy****1234`）。
-- 提交更新时，若前端保留脱敏占位符，后端智能识别并保留数据库中原有真实密钥，杜绝密钥在网络与日志中明文暴露。
+### 5. Minimal Two-Button Task Driver
+Task cards focus strictly on two primary actions:
+- **🌿 Develop (开 发)**: Instructs Pi Agent to write, implement, and refactor code.
+- **🧪 Test (测 试)**: Instructs Pi Agent to execute automated test suites and verify quality standards.
 
-### 3. Pi Coding Agent RPC 协议驱动
-- 遵循官方 `@earendil-works/pi-coding-agent` RPC 标准模式 (`pi --mode rpc`)，严禁使用自制 diff 工具。
-- 通过标准输入输出 (JSONL) 实时调度 Pi Agent 内置工具链：
-  - `read`：读取工程文件内容与上下文；
-  - `write`：创建与覆写工程源码文件；
-  - `edit`：基于模式匹配与代码定位精确修改文件；
-  - `bash`：在项目工作目录安全执行终端构建与测试命令。
-- 后端通过 Server-Sent Events (SSE) 向前端实时推送 Agent 思考过程、工具调用参数与执行结果。
-
-### 4. 自动数据库初始化与种子数据 (Seed Data)
-数据库初始化时自动填充示例数据：
-- **1 个项目**：`DevForge 智能研发工作台` (`https://github.com/snpyeso/vibecoding-one.git`)
-- **1 条需求**：`Pi Coding Agent RPC 协议驱动与提示词流水线集成`
-- **2 个任务**：
-  - `[develop]` 实现 Pi Coding Agent RPC 交互与工具链事件监听
-  - `[test]` 自动化测试套件：提示词顺序与服务端脱敏验证
+### 6. Server-Side Key Masking
+- Supports **Google Gemini**, **OpenAI**, and **OpenAI-compatible protocols (DeepSeek, Ollama, vLLM, etc.)**.
+- API keys are securely persisted on the server and masked on retrieval (e.g. `sk-proj-****abcd`).
+- Updating settings with masked values safely retains existing real keys.
 
 ---
 
-## 📁 目录结构
+## 💻 Installation & Quick Start
 
-```text
-vibecoding-one/
-├── backend/                  # Rust Axum 后端
-│   ├── Cargo.toml            # 依赖配置
-│   ├── src/
-│   │   ├── main.rs           # 服务启动与路由装配
-│   │   ├── lib.rs            # 核心库导出
-│   │   ├── models.rs         # 业务实体 (Project, Requirement, Task, Settings)
-│   │   ├── db.rs             # SQLite 连接池、迁移与种子数据
-│   │   ├── prompt.rs         # 4 级提示词装配器与顺序验证
-│   │   ├── agent.rs          # Pi Coding Agent RPC 进程管理器与事件流
-│   │   ├── git.rs            # Git 工作区与仓库状态检查
-│   │   ├── masking.rs        # 服务端 API Key 脱敏解析
-│   │   └── api.rs            # RESTful API 与 SSE 端点
-│   └── tests/
-│       └── integration_tests.rs # 提示词定序、持久化与脱敏集成测试
-├── frontend/                 # Vue 3 + Vite + TypeScript 前端
-│   ├── package.json
-│   ├── vite.config.ts        # Vite 配置与后端代理
-│   ├── tailwind.config.js    # TailwindCSS 样式配置
-│   └── src/
-│       ├── main.ts           # Vue 入口
-│       ├── App.vue           # 根组件
-│       ├── types/            # TypeScript 类型定义
-│       ├── api/              # API Client 与 SSE 订阅
-│       ├── router/           # 路由系统
-│       ├── stores/           # Pinia 状态管理
-│       ├── components/       # 模态框、执行控制台与导航组件
-│       ├── views/            # 项目、需求、任务、提示词装配与设置视图
-│       └── tests/            # 前端提示词顺序校验测试
-├── package.json              # 根目录统一构建脚本
-└── README.md
+> **Step 1 (separate host install): Pi Coding Agent**
+>
+> Starting this project does **not** install Pi. Backend cargo run and frontend dependency install will not install it either.
+> Develop / Test buttons need pi on the host PATH (the backend spawns pi --mode rpc).
+> On the VPS / Linux / macOS / Windows host, globally install @earendil-works/pi-coding-agent, then run pi --help.
+> Exact commands are in step 1 of each OS section below.
+>
+> If a task fails with the missing Pi CLI process error, pi is missing from the host PATH.
+
+### Host must install (not auto-installed)
+
+| Dependency | Version | Notes |
+|---|---|---|
+| **Pi Coding Agent** | global pi | **Separate install**; project start does not install it |
+| Node.js | 20 or 22+ | Frontend + global pi |
+| Rust | 1.85+ | Backend |
+| Git | 2.30+ | This repo and target repos |
+| OpenSSH | ssh | GitLab SSH |
+| Windows extra | Visual Studio C++ Build Tools | Required to compile Rust |
+
+### Auto-installed by the program
+
+| When | What |
+|---|---|---|
+| Frontend dependency install in frontend/ | Vue / Vite packages into frontend/node_modules |
+| cargo run in backend/ | Rust crates; SQLite is bundled |
+| First backend start | Creates devforge.db (relative to backend/ cwd) |
+
+Do not use the repo-root concurrent start script. Use two terminals (backend + frontend).
+
+
+### System Requirements
+- **Rust**: 1.85.0+ (`rustc`, `cargo`)
+- **Node.js**: v20.x or v22.x+ (`node`, `npm`)
+- **Pi Coding Agent**: `@earendil-works/pi-coding-agent` (global install)
+- **Git**: 2.30+ (`git`)
+
+---
+
+### A. Running on Windows (PowerShell / CMD)
+
+#### 1. Install Prerequisites
+1. Download and install [Rust for Windows (rustup-init.exe)](https://www.rust-lang.org/tools/install).
+2. Download and install [Node.js LTS (v20+ or v22+)](https://nodejs.org/).
+3. Install Pi Coding Agent globally:
+```powershell
+npm install -g @earendil-works/pi-coding-agent
 ```
 
+#### 2. Clone & Install Dependencies
+```powershell
+git clone https://github.com/snpyeso/vibecoding-one.git
+cd vibecoding-one
+
+# Install frontend dependencies
+cd frontend
+npm install
+cd ..
+```
+
+#### 3. Start Backend (Rust Axum)
+Open a PowerShell terminal:
+```powershell
+cd backend
+cargo run
+```
+The backend initializes the SQLite database `devforge.db` and runs on `http://127.0.0.1:3000`.
+
+#### 4. Start Frontend (Vue 3 Vite)
+Open a second PowerShell terminal:
+```powershell
+cd frontend
+npm run dev
+```
+Access the application at `http://localhost:5173`.
+
 ---
 
-## 🚀 快速开始
+### B. Running on Linux (Ubuntu / Debian / CentOS)
 
-### 环境依赖
-- **Rust**: 1.85.0+ (`cargo`)
-- **Node.js**: v20+ / v22+ (`npm`)
-- **Pi Coding Agent**: `@earendil-works/pi-coding-agent` (可选全局安装 `npm i -g @earendil-works/pi-coding-agent@legacy-node20`)
+#### 1. Install Prerequisites
+```bash
+# Update package list & install build tools
+sudo apt update && sudo apt install -y curl build-essential git
 
-### 1. 运行后端 (Rust)
+# Install Rust toolchain
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+
+# Install Node.js (v20 LTS)
+curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+sudo apt install -y nodejs
+
+# Install Pi Coding Agent globally
+npm install -g @earendil-works/pi-coding-agent
+```
+
+#### 2. Clone & Install Dependencies
+```bash
+git clone https://github.com/snpyeso/vibecoding-one.git
+cd vibecoding-one
+
+cd frontend
+npm install
+cd ..
+```
+
+#### 3. Start Backend
 ```bash
 cd backend
 cargo run
 ```
-后端默认运行在 `http://127.0.0.1:3000`，自动初始化 SQLite 数据库 `devforge.db` 并填充种子数据。
+The backend runs on `http://127.0.0.1:3000`.
 
-### 2. 运行前端 (Vue 3)
+#### 4. Start Frontend
 ```bash
 cd frontend
-npm install
-npm run dev
+npm run dev -- --host
 ```
-前端开发服务器启动于 `http://localhost:5173`。
+Open `http://localhost:5173` in your browser.
 
 ---
 
-## 🧪 测试与质量验证
+---
 
-### 运行后端测试套件
+### C. Running on macOS
+
+1. Install Node / Git: brew install node git
+2. First globally install @earendil-works/pi-coding-agent (same command as Windows / Linux step 1), then pi --help
+3. Install Rust with rustup, then source cargo env
+4. Clone, install frontend deps in frontend/, then cargo run in backend/
+5. Second terminal: start the frontend dev server
+6. Open http://127.0.0.1:5173
+
+---
+
+### D. VPS (same as Linux)
+
+Treat the VPS as a Linux host: install Pi on that VPS, and keep target git repos on its disk.
+
+1. Follow B. Linux for Pi, Rust, Node, Git, OpenSSH.
+2. Backend: cargo run in backend/ (port 3000, override with PORT).
+3. Frontend: start the dev server with --host in frontend/ so 5173 is reachable.
+4. Open firewall / security group for 5173 (and 3000 if exposed). nginx in front is optional.
+
+
+## 🌐 Ports & Network Configuration
+
+| Service | Port | Protocol / Route | Purpose |
+|---|---|---|---|
+| **Backend (Rust)** | `3000` | HTTP / SSE (`/api/*`) | REST API & Pi Agent live execution stream |
+| **Frontend (Vite)** | `5173` | HTTP | Vue 3 Cockpit UI (proxies `/api` to `3000`) |
+
+---
+
+## 🔑 AI Provider & API Key Configuration
+
+Access **"⚙️ Cockpit Settings"** in the top right corner to configure models:
+
+1. **OpenAI**:
+   - Base URL: `https://api.openai.com/v1`
+   - Model: `gpt-4o`
+   - API Key: `sk-...`
+2. **Google Gemini**:
+   - Base URL: `https://generativelanguage.googleapis.com`
+   - Model: `gemini-2.5-flash`
+   - API Key: `AIza...`
+3. **DeepSeek / Custom**:
+   - Provider Name: `DeepSeek`
+   - Base URL: `https://api.deepseek.com/v1`
+   - Model: `deepseek-chat`
+   - API Key: `sk-...`
+
+Click **"🔌 Test Connection"** to verify connectivity with server-side key masking protection.
+
+---
+
+## 🦊 GitLab SSH Support & Multi-Repository Sync (Windows & Linux)
+
+vibecoding one fully supports GitLab SSH repository URLs (`git@gitlab.com:group/repo.git`, `git@gitlab.example.com:group/repo.git`, `ssh://git@host/group/repo.git`, and HTTPS).
+
+- **SSH Private Key Configuration**: In Cockpit Settings (`⚙️ 驾驶舱设置`), configure your SSH key path (e.g. `~/.ssh/id_ed25519` or `C:\Users\username\.ssh\id_ed25519`). If left blank, it automatically prefers host `ssh-agent`.
+- **IdentitiesOnly Isolation**: Uses `GIT_SSH_COMMAND` with `-o IdentitiesOnly=yes` when a private key path is set. Private keys are never logged or returned by APIs.
+- **Local Host Execution**: Pi Agent runs in the local repository directories on the host machine, and fetches/clones over GitLab SSH when needed.
+
+---
+
+## 🧪 Testing & Verification
+
+### Backend Test Suite (Rust)
 ```bash
 cargo test --manifest-path backend/Cargo.toml
 ```
-测试内容包含：
-- ✅ 严格四级提示词顺序断言 (`assert idx_input < idx_task < idx_req < idx_proj`)
-- ✅ SQLite 数据库初始化与种子项目、需求、任务持久化验证
-- ✅ Gemini 与 OpenAI 密钥服务端脱敏与安全保留更新逻辑
+Verifies:
+- ✅ Strict 4-stage prompt order (`assert idx_input < idx_tag < idx_task < idx_req < idx_proj`)
+- ✅ GitLab SSH URL parsing (`git@gitlab.com:...`, `git@gitlab.example.com:...`, `ssh://...`)
+- ✅ `GIT_SSH_COMMAND` generation with `IdentitiesOnly=yes` and ssh-agent fallback
+- ✅ SQLite multi-git repo persistence and seed dataset
+- ✅ Tags lifecycle (creation, open rerun, closed bottom records, reopening)
+- ✅ Server-side API key masking and safe resolution
 
-### 运行前端测试与构建
+### Frontend Test Suite & Build (Vue 3 / Vitest / vue-tsc)
 ```bash
 cd frontend
-npm test       # 运行 Vitest 测试
-npm run build  # 运行 vue-tsc 类型检查与 Vite 生产打包
+npm test       # Runs Vitest prompt order & integration tests
+npm run build  # Runs vue-tsc type checking & production Vite build
 ```
 
 ---
 
-## 🔌 API 核心端点
+## 🔌 API Endpoints Reference
 
-| 方法 | 路径 | 描述 |
+| Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/health` | 服务健康检查与版本状态 |
-| `GET` | `/api/settings` | 获取系统设置 (API Key 自动脱敏) |
-| `POST` | `/api/settings` | 更新模型设置 (自动安全过滤脱敏占位符) |
-| `POST` | `/api/settings/test` | 测试服务商连通性 (Gemini / OpenAI / Custom) |
-| `GET` | `/api/projects` | 获取所有项目列表 |
-| `GET` | `/api/projects/:id/git/status` | 获取指定项目的 Git 工作区与分支状态 |
-| `GET` | `/api/requirements` | 获取需求看板列表 (支持按项目过滤) |
-| `GET` | `/api/tasks` | 获取任务列表 (支持按项目/需求/类型/状态过滤) |
-| `POST` | `/api/tasks/:id/compose-prompt` | 按照 4 级顺序装配提示词并持久化 |
-| `POST` | `/api/tasks/:id/run` | 启动 Pi Coding Agent (RPC 模式) 运行任务 |
-| `POST` | `/api/tasks/:id/abort` | 终止正在执行的 Pi Agent 任务 |
-| `GET` | `/api/executions/:id/events` | SSE 实时事件流 (工具调用、思考、日志) |
+| `GET` | `/api/health` | Service health check and host execution status |
+| `GET` | `/api/settings` | Get system settings (API keys masked, SSH path) |
+| `POST` | `/api/settings` | Update settings (safely retains existing keys) |
+| `POST` | `/api/settings/test` | Test provider connectivity |
+| `POST` | `/api/settings/test-ssh` | Test GitLab SSH handshake & key validity |
+| `GET` | `/api/projects` | List all projects with Multi-Git repositories |
+| `POST` | `/api/projects` | Create a project with multi-git repo configuration (GitLab SSH supported) |
+| `GET` | `/api/projects/:id` | Get project details |
+| `PUT` | `/api/projects/:id` | Update project name, description, and repository URLs |
+| `DELETE` | `/api/projects/:id` | Delete project and associated repositories |
+| `GET` | `/api/projects/:id/repos` | List repositories for a project |
+| `GET` | `/api/projects/:id/git/status` | Get Git status for project |
+| `POST` | `/api/projects/:id/git/sync` | Sync all project repositories over SSH/HTTPS |
+| `POST` | `/api/projects/:id/git/fetch` | Fetch latest changes for project repositories |
+| `POST` | `/api/projects/:id/git/pull` | Pull latest code for project repositories |
+| `POST` | `/api/projects/:id/repos/:repo_id/git/sync` | Sync specific repository over SSH/HTTPS |
+| `GET` | `/api/requirements` | List requirements (supports filtering) |
+| `GET` | `/api/tasks` | List tasks (supports filtering) |
+| `POST` | `/api/tasks/:id/compose-prompt` | Compose 4-stage prompt with multi-git context |
+| `POST` | `/api/tasks/:id/run` | Launch host Pi Agent in task target repo directory (SSH env enabled) |
+| `POST` | `/api/tasks/:id/abort` | Abort active task execution |
+| `GET` | `/api/tags` | List tags (supports target_type, target_id, status) |
+| `POST` | `/api/tags` | Create a tag on requirement, task, or test |
+| `PUT` | `/api/tags/:id/close` | Close tag (archives to bottom record) |
+| `PUT` | `/api/tags/:id/reopen` | Reopen a closed tag |
+| `POST` | `/api/tags/:id/rerun` | Rerun task/requirement carrying the tag |
+| GET | /api/tasks/:id/develop-logs | List AI develop logs for a task |
+| GET | /api/tasks/:id/latest-untested-develop-log | Latest untested develop log for a task |
+| GET | /api/tasks/:id/test-reports | Test reports (with rectification items) |
+| GET | /api/develop-logs/:id | Get one develop log |
+| GET | /api/test-reports/:id | Get one test report |
+| `GET` | `/api/executions/:id/events` | SSE live stream (tool calls, thinking, logs) |
 
 ---
 
-## 📄 开源许可证
-本项目采用 [MIT License](LICENSE) 开源许可。
+## 📄 License
+This project is licensed under the [MIT License](LICENSE).

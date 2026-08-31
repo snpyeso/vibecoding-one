@@ -72,14 +72,18 @@ impl AgentRunner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_task(
         &self,
         task: Task,
-        working_dir: String,
+        target_repos: Vec<crate::models::ProjectRepo>,
+        default_working_dir: String,
         prompt: String,
         settings: Settings,
         override_provider: Option<String>,
         override_model: Option<String>,
+        task_kind: Option<String>,
+        tested_develop_log_id: Option<String>,
     ) -> Result<String, String> {
         let execution_id = format!("exec-{}", uuid::Uuid::new_v4());
         let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
@@ -99,10 +103,14 @@ impl AgentRunner {
             _ => "gpt-4o".to_string(),
         });
 
+        let is_test = task_kind.as_deref() == Some("test") || (task_kind.is_none() && task.task_type == "test");
+        let kind_str = if is_test { "test" } else { "develop" };
+
         let now = Utc::now().to_rfc3339();
         let execution = TaskExecution {
             id: execution_id.clone(),
             task_id: task.id.clone(),
+            kind: kind_str.to_string(),
             status: "running".to_string(),
             prompt: prompt.clone(),
             agent_mode: "pi_rpc".to_string(),
@@ -110,6 +118,9 @@ impl AgentRunner {
             model: model.clone(),
             logs: String::new(),
             tool_calls: "[]".to_string(),
+            summary_json: None,
+            tested_by_execution_id: None,
+            tested_develop_execution_id: None,
             started_at: now,
             completed_at: None,
             error_message: None,
@@ -123,75 +134,270 @@ impl AgentRunner {
         let runner_clone = self.clone();
         let task_id = task.id.clone();
         let exec_id = execution_id.clone();
+        let tested_dev_id = tested_develop_log_id.clone();
 
         tokio::spawn(async move {
-            let result = runner_clone
-                .execute_pi_rpc(
-                    &exec_id,
-                    &task_id,
-                    &working_dir,
-                    &prompt,
-                    &settings,
-                    &provider,
-                    &model,
-                    &mut cancel_rx,
-                )
-                .await;
+            let working_targets: Vec<crate::models::ProjectRepo> = if target_repos.is_empty() {
+                vec![crate::models::ProjectRepo {
+                    id: "repo-default".to_string(),
+                    project_id: "".to_string(),
+                    label: "main".to_string(),
+                    git_url: "".to_string(),
+                    branch: "main".to_string(),
+                    local_dir: default_working_dir,
+                    is_default: true,
+                    created_at: "".to_string(),
+                    updated_at: "".to_string(),
+                }]
+            } else {
+                target_repos
+            };
+
+            let mut all_logs = String::new();
+            let mut all_tool_calls: Vec<serde_json::Value> = Vec::new();
+            let total_targets = working_targets.len();
+            let mut run_error: Option<String> = None;
+
+            for (idx, repo) in working_targets.iter().enumerate() {
+                let label = &repo.label;
+                let dir = &repo.local_dir;
+
+                if total_targets > 1 {
+                    let header = format!("\n========================================\n[代码库协同 #{}/{}: {}] 运行目录: {}\n========================================\n", idx + 1, total_targets, label, dir);
+                    all_logs.push_str(&header);
+                    runner_clone.emit_log(
+                        &exec_id,
+                        &task_id,
+                        "info",
+                        &format!("开始在代码库 [{}] ({}) 中执行 Pi Agent (Step {}/{})", label, dir, idx + 1, total_targets),
+                        None,
+                        None,
+                        None,
+                    );
+                }
+
+                // If local directory doesn't exist and repo has git_url, attempt sync/clone from GitLab over SSH/HTTPS
+                let dir_path = Path::new(dir);
+                if (!dir_path.exists() || !dir_path.join(".git").exists()) && !repo.git_url.trim().is_empty() {
+                    runner_clone.emit_log(
+                        &exec_id,
+                        &task_id,
+                        "info",
+                        &format!("代码库 [{}] 本地目录尚未就绪，准备通过 SSH/HTTPS 同步远程仓库 ({})...", label, repo.git_url),
+                        None,
+                        None,
+                        None,
+                    );
+                    let sync_res = crate::git::sync_repo(repo, &settings).await;
+                    match sync_res {
+                        Ok(sync_info) if sync_info.success => {
+                            let msg = format!("代码库同步成功: {}", sync_info.message);
+                            all_logs.push_str(&format!("[Git Sync] {}\n", msg));
+                            runner_clone.emit_log(&exec_id, &task_id, "info", &msg, None, None, None);
+                        }
+                        Ok(sync_info) => {
+                            let msg = format!("代码库自动同步告警: {}", sync_info.message);
+                            all_logs.push_str(&format!("[Git Sync Warning] {}\n", msg));
+                            runner_clone.emit_log(&exec_id, &task_id, "info", &msg, None, None, None);
+                        }
+                        Err(e) => {
+                            let msg = format!("代码库同步错误: {}", e);
+                            all_logs.push_str(&format!("[Git Sync Error] {}\n", msg));
+                            runner_clone.emit_log(&exec_id, &task_id, "info", &msg, None, None, None);
+                        }
+                    }
+                }
+
+                let repo_result = runner_clone
+                    .execute_pi_rpc(
+                        &exec_id,
+                        &task_id,
+                        dir,
+                        &prompt,
+                        &settings,
+                        &provider,
+                        &model,
+                        &mut cancel_rx,
+                    )
+                    .await;
+
+                match repo_result {
+                    Ok((logs, tool_calls_json)) => {
+                        all_logs.push_str(&logs);
+                        all_logs.push('\n');
+                        if let Ok(tc_vec) = serde_json::from_str::<Vec<serde_json::Value>>(&tool_calls_json) {
+                            all_tool_calls.extend(tc_vec);
+                        }
+                    }
+                    Err(e) => {
+                        run_error = Some(e);
+                        break;
+                    }
+                }
+            }
 
             let mut active = runner_clone.active_executions.lock().await;
             active.remove(&task_id);
 
             let completed_at = Utc::now().to_rfc3339();
-            match result {
-                Ok((final_logs, tool_calls_json)) => {
-                    let _ = db::update_task_execution(
+            let tool_calls_json = serde_json::to_string(&all_tool_calls).unwrap_or_else(|_| "[]".to_string());
+
+            let status = if let Some(ref err_msg) = run_error {
+                let is_cancelled = err_msg.contains("cancelled") || err_msg.contains("已取消");
+                if is_cancelled { "cancelled" } else { "failed" }
+            } else {
+                "success"
+            };
+
+            let err_msg_opt = run_error.as_deref();
+
+            // Post-execution AI Processing: Develop Log or Test Report
+            let (summary_json_str, tested_dev_exec_id) = if !is_test {
+                // 开发 (Develop) Run Completed: Call AI to summarize develop log
+                let summary_res = crate::ai::summarize_develop_execution_ai(
+                    &settings,
+                    &task,
+                    status,
+                    &all_logs,
+                    &tool_calls_json,
+                    err_msg_opt,
+                )
+                .await;
+
+                let devlog_id = format!("devlog-{}", uuid::Uuid::new_v4());
+                let devlog = crate::models::DevelopLog {
+                    id: devlog_id,
+                    task_id: task_id.clone(),
+                    execution_id: exec_id.clone(),
+                    status: status.to_string(),
+                    summary: summary_res.summary.clone(),
+                    checklist: summary_res.checklist.clone(),
+                    tested_by_execution_id: None,
+                    tested_at: None,
+                    created_at: completed_at.clone(),
+                };
+                let _ = db::insert_develop_log(&runner_clone.pool, &devlog);
+                (serde_json::to_string(&summary_res).ok(), None)
+            } else {
+                // 测试 (Test) Run Completed: Call AI to generate test report
+                let tested_develop_log = if let Some(ref d_id) = tested_dev_id {
+                    db::get_develop_log(&runner_clone.pool, d_id).ok().flatten()
+                } else {
+                    db::get_latest_untested_develop_log(&runner_clone.pool, &task_id).ok().flatten()
+                };
+
+                let dev_exec_id = tested_develop_log.as_ref().map(|d| d.execution_id.clone());
+
+                let report_res = crate::ai::generate_test_report_ai(
+                    &settings,
+                    &task,
+                    tested_develop_log.as_ref(),
+                    status,
+                    &all_logs,
+                    &tool_calls_json,
+                    err_msg_opt,
+                )
+                .await;
+
+                let report_id = format!("testreport-{}", uuid::Uuid::new_v4());
+                let report = crate::models::TestReport {
+                    id: report_id,
+                    task_id: task_id.clone(),
+                    execution_id: exec_id.clone(),
+                    develop_execution_id: tested_develop_log.as_ref().map(|d| d.execution_id.clone()),
+                    develop_log_id: tested_develop_log.as_ref().map(|d| d.id.clone()),
+                    status: status.to_string(),
+                    title: format!("测试报告 - {}", task.title),
+                    summary: report_res.summary.clone(),
+                    passed_items: report_res.passed_items.clone(),
+                    failed_items: report_res.failed_items.clone(),
+                    rectification_items: report_res.rectification_items.clone(),
+                    created_at: completed_at.clone(),
+                };
+                let _ = db::insert_test_report(&runner_clone.pool, &report);
+
+                // Mark the develop log and its execution as tested
+                if let Some(ref dl) = tested_develop_log {
+                    let _ = db::mark_develop_log_tested(&runner_clone.pool, &dl.id, &exec_id);
+                    let _ = db::update_task_execution_kind_and_tested(
                         &runner_clone.pool,
-                        &exec_id,
-                        "success",
-                        &final_logs,
-                        &tool_calls_json,
-                        Some(&completed_at),
+                        &dl.execution_id,
+                        "develop",
+                        Some(&exec_id),
                         None,
                     );
-                    let _ = db::update_task_status(&runner_clone.pool, &task_id, "success");
-
-                    let _ = runner_clone.event_broadcaster.send(AgentLogEvent {
-                        execution_id: exec_id.clone(),
-                        task_id: task_id.clone(),
-                        event_type: "done".to_string(),
-                        message: "任务执行完成 (Task completed successfully)".to_string(),
-                        tool_name: None,
-                        tool_args: None,
-                        tool_result: None,
-                        timestamp: completed_at,
-                    });
                 }
-                Err(err_msg) => {
-                    let is_cancelled = err_msg.contains("cancelled") || err_msg.contains("已取消");
-                    let status = if is_cancelled { "cancelled" } else { "failed" };
 
-                    let _ = db::update_task_execution(
-                        &runner_clone.pool,
-                        &exec_id,
-                        status,
-                        &err_msg,
-                        "[]",
-                        Some(&completed_at),
-                        Some(&err_msg),
-                    );
-                    let _ = db::update_task_status(&runner_clone.pool, &task_id, status);
+                (serde_json::to_string(&report_res).ok(), dev_exec_id)
+            };
 
-                    let _ = runner_clone.event_broadcaster.send(AgentLogEvent {
-                        execution_id: exec_id.clone(),
-                        task_id: task_id.clone(),
-                        event_type: if is_cancelled { "cancelled".to_string() } else { "error".to_string() },
-                        message: err_msg,
-                        tool_name: None,
-                        tool_args: None,
-                        tool_result: None,
-                        timestamp: completed_at,
-                    });
-                }
+            if let Some(err_msg) = run_error {
+                let is_cancelled = err_msg.contains("cancelled") || err_msg.contains("已取消");
+                let _ = db::update_task_execution(
+                    &runner_clone.pool,
+                    &exec_id,
+                    status,
+                    &format!("{}\n[Error] {}", all_logs, err_msg),
+                    &tool_calls_json,
+                    summary_json_str.as_deref(),
+                    Some(&completed_at),
+                    Some(&err_msg),
+                );
+                let _ = db::update_task_execution_kind_and_tested(
+                    &runner_clone.pool,
+                    &exec_id,
+                    kind_str,
+                    None,
+                    tested_dev_exec_id.as_deref(),
+                );
+                let _ = db::update_task_status(&runner_clone.pool, &task_id, status);
+
+                let _ = runner_clone.event_broadcaster.send(AgentLogEvent {
+                    execution_id: exec_id.clone(),
+                    task_id: task_id.clone(),
+                    event_type: if is_cancelled { "cancelled".to_string() } else { "error".to_string() },
+                    message: err_msg,
+                    tool_name: None,
+                    tool_args: None,
+                    tool_result: None,
+                    timestamp: completed_at,
+                });
+            } else {
+                let _ = db::update_task_execution(
+                    &runner_clone.pool,
+                    &exec_id,
+                    "success",
+                    &all_logs,
+                    &tool_calls_json,
+                    summary_json_str.as_deref(),
+                    Some(&completed_at),
+                    None,
+                );
+                let _ = db::update_task_execution_kind_and_tested(
+                    &runner_clone.pool,
+                    &exec_id,
+                    kind_str,
+                    None,
+                    tested_dev_exec_id.as_deref(),
+                );
+                let _ = db::update_task_status(&runner_clone.pool, &task_id, "success");
+
+                let _ = runner_clone.event_broadcaster.send(AgentLogEvent {
+                    execution_id: exec_id.clone(),
+                    task_id: task_id.clone(),
+                    event_type: "done".to_string(),
+                    message: if total_targets > 1 {
+                        format!("多代码库协同任务已成功执行完成 (共 {} 个代码库)", total_targets)
+                    } else if is_test {
+                        "测试任务执行完成并已生成测试报告 (Test completed, report generated)".to_string()
+                    } else {
+                        "开发任务执行完成并已生成开发记录 (Develop completed, log generated)".to_string()
+                    },
+                    tool_name: None,
+                    tool_args: None,
+                    tool_result: None,
+                    timestamp: completed_at,
+                });
             }
         });
 
@@ -285,6 +491,9 @@ impl AgentRunner {
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
+
+        // Configure GIT_SSH_COMMAND for GitLab SSH support in Pi Agent and tool commands
+        crate::git::apply_git_ssh_env(&mut cmd, settings);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,

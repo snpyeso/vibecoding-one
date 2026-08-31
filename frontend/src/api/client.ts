@@ -3,25 +3,36 @@ import type {
   CreateProjectRequest,
   CreatePromptRequest,
   CreateRequirementRequest,
+  CreateTagRequest,
   CreateTaskRequest,
+  DevelopLog,
   GenerateRequirementRequest,
   GenerateRequirementResponse,
   GenerateTaskRequest,
   GenerateTaskResponse,
   GitStatusInfo,
+  GitSyncResult,
   MaskedSettings,
   Project,
+  ProjectRepo,
   Prompt,
   ReorderPromptsRequest,
   Requirement,
+  RerunWithTagRequest,
+  RunTaskRequest,
+  Tag,
   Task,
   TaskExecution,
   TestConnectionRequest,
   TestConnectionResponse,
+  TestReport,
+  TestSshConnectionRequest,
+  TestSshConnectionResponse,
   UpdateProjectRequest,
   UpdatePromptRequest,
   UpdateRequirementRequest,
   UpdateSettingsRequest,
+  UpdateTagRequest,
   UpdateTaskRequest,
 } from '../types';
 
@@ -53,7 +64,7 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 
 export const api = {
   // Health
-  getHealth: () => request<{ status: string; app: string; version: string; pi_agent: string }>('/health'),
+  getHealth: () => request<{ status: string; app: string; version: string; pi_agent: string; execution_host: string }>('/health'),
 
   // Settings
   getSettings: () => request<MaskedSettings>('/settings'),
@@ -67,8 +78,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  testSshConnection: (payload: TestSshConnectionRequest) =>
+    request<TestSshConnectionResponse>('/settings/test-ssh', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
-  // Projects
+  // Projects & Multi-Git Repos
   listProjects: () => request<Project[]>('/projects'),
   getProject: (id: string) => request<Project>(`/projects/${id}`),
   createProject: (payload: CreateProjectRequest) =>
@@ -85,7 +101,29 @@ export const api = {
     request<{ success: boolean }>(`/projects/${id}`, {
       method: 'DELETE',
     }),
+  listProjectRepos: (projectId: string) => request<ProjectRepo[]>(`/projects/${projectId}/repos`),
+  createProjectRepo: (projectId: string, payload: { label: string; git_url: string; branch?: string; local_dir: string; is_default?: boolean }) =>
+    request<ProjectRepo>(`/projects/${projectId}/repos`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   getProjectGitStatus: (id: string) => request<GitStatusInfo>(`/projects/${id}/git/status`),
+  getProjectRepoGitStatus: (projectId: string, repoId: string) =>
+    request<GitStatusInfo>(`/projects/${projectId}/repos/${repoId}/git/status`),
+  syncProjectGit: (projectId: string) =>
+    request<GitSyncResult[]>(`/projects/${projectId}/git/sync`, { method: 'POST' }),
+  fetchProjectGit: (projectId: string) =>
+    request<GitSyncResult[]>(`/projects/${projectId}/git/fetch`, { method: 'POST' }),
+  pullProjectGit: (projectId: string) =>
+    request<GitSyncResult[]>(`/projects/${projectId}/git/pull`, { method: 'POST' }),
+  syncProjectRepoGit: (projectId: string, repoId: string) =>
+    request<GitSyncResult>(`/projects/${projectId}/repos/${repoId}/git/sync`, { method: 'POST' }),
+  fetchProjectRepoGit: (projectId: string, repoId: string) =>
+    request<GitSyncResult>(`/projects/${projectId}/repos/${repoId}/git/fetch`, { method: 'POST' }),
+  pullProjectRepoGit: (projectId: string, repoId: string) =>
+    request<GitSyncResult>(`/projects/${projectId}/repos/${repoId}/git/pull`, { method: 'POST' }),
+  cloneProjectRepoGit: (projectId: string, repoId: string) =>
+    request<GitSyncResult>(`/projects/${projectId}/repos/${repoId}/git/clone`, { method: 'POST' }),
 
   // Requirements
   listRequirements: (projectId?: string) => {
@@ -131,21 +169,101 @@ export const api = {
     request<{ success: boolean }>(`/tasks/${id}`, {
       method: 'DELETE',
     }),
-  composePrompt: (taskId: string, userInput?: string, persist: boolean = true) =>
-    request<ComposePromptResponse>(`/tasks/${taskId}/compose-prompt`, {
+  composePrompt: (taskId: string, userInput?: string, repoIds?: string[] | string, carryingTag?: string, persist: boolean = true) => {
+    const payload: any = { user_input: userInput, carrying_tag: carryingTag, persist };
+    if (Array.isArray(repoIds)) {
+      payload.repo_ids = repoIds;
+    } else if (typeof repoIds === 'string') {
+      payload.repo_id = repoIds;
+      payload.repo_ids = [repoIds];
+    }
+    return request<ComposePromptResponse>(`/tasks/${taskId}/compose-prompt`, {
       method: 'POST',
-      body: JSON.stringify({ user_input: userInput, persist }),
-    }),
-  runTask: (taskId: string, userInput?: string, provider?: string, model?: string) =>
-    request<{ success: boolean; execution_id: string }>(`/tasks/${taskId}/run`, {
+      body: JSON.stringify(payload),
+    });
+  },
+  runTask: (
+    taskId: string,
+    userInput?: string,
+    provider?: string,
+    model?: string,
+    repoIds?: string[] | string,
+    carryingTag?: string,
+    options?: { task_type?: string; tested_develop_log_id?: string; force?: boolean }
+  ) => {
+    const payload: RunTaskRequest = {
+      user_input: userInput,
+      provider,
+      model,
+      carrying_tag: carryingTag,
+      task_type: options?.task_type,
+      tested_develop_log_id: options?.tested_develop_log_id,
+      force: options?.force,
+    };
+    if (Array.isArray(repoIds)) {
+      payload.repo_ids = repoIds;
+    } else if (typeof repoIds === 'string') {
+      payload.repo_id = repoIds;
+      payload.repo_ids = [repoIds];
+    }
+    return request<{ success: boolean; execution_id: string; task_type?: string; tested_develop_log_id?: string }>(`/tasks/${taskId}/run`, {
       method: 'POST',
-      body: JSON.stringify({ user_input: userInput, provider, model }),
-    }),
+      body: JSON.stringify(payload),
+    });
+  },
   abortTask: (taskId: string) =>
     request<{ success: boolean }>(`/tasks/${taskId}/abort`, {
       method: 'POST',
     }),
   listTaskExecutions: (taskId: string) => request<TaskExecution[]>(`/tasks/${taskId}/executions`),
+
+  // Develop Logs (AI 开发记录)
+  listDevelopLogs: (taskId: string) => request<DevelopLog[]>(`/tasks/${taskId}/develop-logs`),
+  getLatestUntestedDevelopLog: (taskId: string) =>
+    request<DevelopLog | null>(`/tasks/${taskId}/latest-untested-develop-log`),
+  getDevelopLog: (id: string) => request<DevelopLog>(`/develop-logs/${id}`),
+
+  // Test Reports (AI 测试报告)
+  listTestReports: (taskId: string) => request<TestReport[]>(`/tasks/${taskId}/test-reports`),
+  getTestReport: (id: string) => request<TestReport>(`/test-reports/${id}`),
+
+  // Tags (Requirement, Task, Test tags)
+  listTags: (targetType?: string, targetId?: string, status?: string) => {
+    const params = new URLSearchParams();
+    if (targetType) params.append('target_type', targetType);
+    if (targetId) params.append('target_id', targetId);
+    if (status) params.append('status', status);
+    const q = params.toString() ? `?${params.toString()}` : '';
+    return request<Tag[]>(`/tags${q}`);
+  },
+  getTag: (id: string) => request<Tag>(`/tags/${id}`),
+  createTag: (payload: CreateTagRequest) =>
+    request<Tag>('/tags', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateTag: (id: string, payload: UpdateTagRequest) =>
+    request<Tag>(`/tags/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  closeTag: (id: string) =>
+    request<Tag>(`/tags/${id}/close`, {
+      method: 'PUT',
+    }),
+  reopenTag: (id: string) =>
+    request<Tag>(`/tags/${id}/reopen`, {
+      method: 'PUT',
+    }),
+  rerunWithTag: (id: string, payload?: RerunWithTagRequest) =>
+    request<{ success: boolean; execution_id: string; carrying_tag: string; task_id: string }>(`/tags/${id}/rerun`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }),
+  deleteTag: (id: string) =>
+    request<{ success: boolean }>(`/tags/${id}`, {
+      method: 'DELETE',
+    }),
 
   // Executions
   getExecution: (id: string) => request<TaskExecution>(`/executions/${id}`),
@@ -200,8 +318,18 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  splitRequirementAi: (payload: { project_id: string; requirement_id: string; prompt?: string }) =>
+    request<Requirement[]>('/ai/split-requirement', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   generateTaskAi: (payload: GenerateTaskRequest) =>
     request<GenerateTaskResponse>('/ai/generate-task', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  generateTasksAi: (payload: { project_id: string; requirement_id: string; prompt?: string }) =>
+    request<Task[]>('/ai/generate-tasks', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
