@@ -1,0 +1,21 @@
+{
+  "name": "devforge",
+  "version": "0.1.0",
+  "description": "DevForge - Vue3+Vite+TS Frontend, Rust+SQLite Backend with Pi Coding Agent",
+  "scripts": {
+    "dev": "concurrently \"npm --prefix backend run-dev\" \"npm --prefix frontend dev\"",
+    "build": "cargo build --release --manifest-path backend/Cargo.toml && npm --prefix frontend run build",
+    "test": "cargo test --manifest-path backend/Cargo.toml && npm --prefix frontend test",
+    "test:backend": "cargo test --manifest-path backend/Cargo.toml",
+    "test:frontend": "npm --prefix frontend test"
+  },
+  "keywords": [
+    "devforge",
+    "vue3",
+    "rust",
+    "sqlite",
+    "pi-coding-agent"
+  ],
+  "author": "",
+  "license": "MIT"
+}
