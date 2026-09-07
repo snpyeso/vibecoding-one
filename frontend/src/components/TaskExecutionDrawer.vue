@@ -220,7 +220,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'close'): void;
-  (e: 'taskFinished'): void;
+  (e: 'taskFinished', status: Task['status']): void;
 }>();
 
 const events = shallowRef<AgentLogEvent[]>([]);
@@ -263,11 +263,13 @@ watch(
       rawLogs.value = '';
       status.value = 'running';
       showPrompt.value = false;
+      let executionIsRunning = true;
 
       // Load initial execution record
       try {
         const execution = await api.getExecution(execId as string);
         status.value = execution.status;
+        executionIsRunning = execution.status === 'running';
         rawLogs.value = execution.logs || '';
         currentComposedPrompt.value = execution.prompt || '';
         if (execution.tool_calls) {
@@ -276,6 +278,9 @@ watch(
           } catch {
             // ignore
           }
+        }
+        if (!executionIsRunning) {
+          emit('taskFinished', execution.status);
         }
       } catch (err) {
         console.error('Failed to load initial execution:', err);
@@ -286,6 +291,7 @@ watch(
         unsubscribeSse();
         unsubscribeSse = null;
       }
+      if (!executionIsRunning) return;
 
       unsubscribeSse = api.subscribeExecutionEvents(
         execId as string,
@@ -305,13 +311,13 @@ watch(
             currentTool.value = null;
           } else if (evt.event_type === 'done') {
             status.value = 'success';
-            emit('taskFinished');
+            emit('taskFinished', 'success');
           } else if (evt.event_type === 'error') {
             status.value = 'failed';
-            emit('taskFinished');
+            emit('taskFinished', 'failed');
           } else if (evt.event_type === 'cancelled') {
             status.value = 'cancelled';
-            emit('taskFinished');
+            emit('taskFinished', 'cancelled');
           }
 
           if (autoScroll.value) {
@@ -354,6 +360,7 @@ async function abortTask() {
   try {
     await api.abortTask(props.task.id);
     status.value = 'cancelled';
+    emit('taskFinished', 'cancelled');
   } catch (err) {
     alert('取消失败: ' + getErrorMessage(err));
   }

@@ -2568,7 +2568,10 @@ async function runTestAction(task: Task, proj?: Project) {
   }
 }
 
-function onTaskExecutionFinished() {
+function onTaskExecutionFinished(status: Task['status']) {
+  if (currentExecutingTask.value) {
+    currentExecutingTask.value.status = status;
+  }
   if (selectedRequirement.value) {
     fetchTasksForRequirement(selectedRequirement.value.id);
     refreshTags();
