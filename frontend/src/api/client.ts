@@ -1,4 +1,6 @@
 import type {
+  AgentLogEvent,
+  ComposePromptRequest,
   ComposePromptResponse,
   CreateProjectRequest,
   CreatePromptRequest,
@@ -170,7 +172,7 @@ export const api = {
       method: 'DELETE',
     }),
   composePrompt: (taskId: string, userInput?: string, repoIds?: string[] | string, carryingTag?: string, persist: boolean = true) => {
-    const payload: any = { user_input: userInput, carrying_tag: carryingTag, persist };
+    const payload: ComposePromptRequest = { user_input: userInput, carrying_tag: carryingTag, persist };
     if (Array.isArray(repoIds)) {
       payload.repo_ids = repoIds;
     } else if (typeof repoIds === 'string') {
@@ -267,18 +269,18 @@ export const api = {
 
   // Executions
   getExecution: (id: string) => request<TaskExecution>(`/executions/${id}`),
-  subscribeExecutionEvents: (executionId: string, onEvent: (data: any) => void, onError?: (err: any) => void) => {
+  subscribeExecutionEvents: (executionId: string, onEvent: (data: AgentLogEvent) => void, onError?: (err: Event) => void) => {
     const eventSource = new EventSource(`${API_BASE}/executions/${executionId}/events`);
     eventSource.onmessage = (e) => {
       try {
-        const parsed = JSON.parse(e.data);
+        const parsed = JSON.parse(e.data) as AgentLogEvent;
         onEvent(parsed);
       } catch (err) {
         console.error('Failed to parse SSE event:', err);
       }
     };
     if (onError) {
-      eventSource.onerror = onError;
+      eventSource.onerror = (event) => onError(event);
     }
     return () => eventSource.close();
   },

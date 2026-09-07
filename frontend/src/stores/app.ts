@@ -2,6 +2,7 @@ import { defineStore } from 'pinia';
 import { ref } from 'vue';
 import { api } from '../api/client';
 import type { MaskedSettings, Project } from '../types';
+import { getErrorMessage } from '../utils/errors';
 
 export const useAppStore = defineStore('app', () => {
   const projects = ref<Project[]>([]);
@@ -18,8 +19,8 @@ export const useAppStore = defineStore('app', () => {
       if (data.length > 0 && !currentProject.value) {
         currentProject.value = data[0];
       }
-    } catch (err: any) {
-      error.value = err.message || '获取项目列表失败';
+    } catch (err) {
+      error.value = getErrorMessage(err, '获取项目列表失败');
     } finally {
       loading.value = false;
     }
@@ -29,7 +30,7 @@ export const useAppStore = defineStore('app', () => {
     try {
       const data = await api.getSettings();
       settings.value = data;
-    } catch (err: any) {
+    } catch (err) {
       console.error('获取设置失败:', err);
     }
   }

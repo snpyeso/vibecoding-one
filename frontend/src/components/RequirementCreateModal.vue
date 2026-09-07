@@ -150,6 +150,7 @@
 import { ref } from 'vue';
 import { api } from '../api/client';
 import type { CreateRequirementRequest } from '../types';
+import { getErrorMessage } from '../utils/errors';
 
 const props = defineProps<{
   isOpen: boolean;
@@ -189,8 +190,8 @@ async function generateWithAi() {
     if (res.sample_prompts && res.sample_prompts.length > 0) {
       aiSamplePrompts.value = res.sample_prompts;
     }
-  } catch (err: any) {
-    aiError.value = err.message || 'AI 生成失败，请检查设置中的 API Key 或继续手动填写';
+  } catch (err) {
+    aiError.value = getErrorMessage(err, 'AI 生成失败，请检查设置中的 API Key 或继续手动填写');
   } finally {
     aiLoading.value = false;
   }

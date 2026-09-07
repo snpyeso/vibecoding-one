@@ -1,3 +1,11 @@
+export type JsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | JsonValue[]
+  | { [key: string]: JsonValue };
+
 export interface ProjectRepo {
   id: string;
   project_id: string;
@@ -218,8 +226,8 @@ export interface TestReport {
 export interface ToolCallRecord {
   id: string;
   name: string; // "read" | "write" | "edit" | "bash"
-  args: Record<string, any>;
-  result?: Record<string, any> | string | null;
+  args: JsonValue;
+  result?: JsonValue;
   is_error: boolean;
   timestamp: string;
 }
@@ -230,8 +238,8 @@ export interface AgentLogEvent {
   event_type: 'info' | 'agent_start' | 'tool_start' | 'tool_update' | 'tool_end' | 'text_delta' | 'agent_end' | 'error' | 'done' | 'cancelled';
   message: string;
   tool_name?: string | null;
-  tool_args?: any;
-  tool_result?: any;
+  tool_args?: JsonValue;
+  tool_result?: JsonValue;
   timestamp: string;
 }
 
