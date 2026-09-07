@@ -206,9 +206,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { api } from '../api/client';
-import type { AgentLogEvent, Task, ToolCallRecord } from '../types';
+import type { AgentLogEvent, JsonValue, Task, ToolCallRecord } from '../types';
+import { getErrorMessage } from '../utils/errors';
 
 const props = defineProps<{
   isOpen: boolean;
@@ -219,11 +220,11 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'close'): void;
-  (e: 'taskFinished'): void;
+  (e: 'taskFinished', status: Task['status']): void;
 }>();
 
-const events = ref<AgentLogEvent[]>([]);
-const toolCalls = ref<ToolCallRecord[]>([]);
+const events = shallowRef<AgentLogEvent[]>([]);
+const toolCalls = shallowRef<ToolCallRecord[]>([]);
 const currentTool = ref<string | null>(null);
 const status = ref<'running' | 'success' | 'failed' | 'cancelled' | 'pending'>('running');
 const rawLogs = ref<string>('');
@@ -262,19 +263,24 @@ watch(
       rawLogs.value = '';
       status.value = 'running';
       showPrompt.value = false;
+      let executionIsRunning = true;
 
       // Load initial execution record
       try {
         const execution = await api.getExecution(execId as string);
-        status.value = execution.status as any;
+        status.value = execution.status;
+        executionIsRunning = execution.status === 'running';
         rawLogs.value = execution.logs || '';
         currentComposedPrompt.value = execution.prompt || '';
         if (execution.tool_calls) {
           try {
-            toolCalls.value = JSON.parse(execution.tool_calls);
+            toolCalls.value = JSON.parse(execution.tool_calls) as ToolCallRecord[];
           } catch {
             // ignore
           }
+        }
+        if (!executionIsRunning) {
+          emit('taskFinished', execution.status);
         }
       } catch (err) {
         console.error('Failed to load initial execution:', err);
@@ -285,32 +291,33 @@ watch(
         unsubscribeSse();
         unsubscribeSse = null;
       }
+      if (!executionIsRunning) return;
 
       unsubscribeSse = api.subscribeExecutionEvents(
         execId as string,
         (evt: AgentLogEvent) => {
-          events.value.push(evt);
+          events.value = [...events.value, evt];
 
           if (evt.event_type === 'tool_start') {
             currentTool.value = evt.tool_name || null;
-            toolCalls.value.push({
+            toolCalls.value = [...toolCalls.value, {
               id: evt.execution_id + '-' + toolCalls.value.length,
               name: evt.tool_name || 'unknown',
-              args: evt.tool_args,
+              args: evt.tool_args ?? null,
               is_error: false,
               timestamp: evt.timestamp,
-            });
+            }];
           } else if (evt.event_type === 'tool_end') {
             currentTool.value = null;
           } else if (evt.event_type === 'done') {
             status.value = 'success';
-            emit('taskFinished');
+            emit('taskFinished', 'success');
           } else if (evt.event_type === 'error') {
             status.value = 'failed';
-            emit('taskFinished');
+            emit('taskFinished', 'failed');
           } else if (evt.event_type === 'cancelled') {
             status.value = 'cancelled';
-            emit('taskFinished');
+            emit('taskFinished', 'cancelled');
           }
 
           if (autoScroll.value) {
@@ -353,8 +360,9 @@ async function abortTask() {
   try {
     await api.abortTask(props.task.id);
     status.value = 'cancelled';
-  } catch (err: any) {
-    alert('取消失败: ' + (err.message || err));
+    emit('taskFinished', 'cancelled');
+  } catch (err) {
+    alert('取消失败: ' + getErrorMessage(err));
   }
 }
 
@@ -373,7 +381,7 @@ function formatTime(iso: string) {
   return d.toLocaleTimeString();
 }
 
-function formatJson(val: any) {
+function formatJson(val: JsonValue | undefined) {
   if (typeof val === 'string') return val;
   return JSON.stringify(val, null, 2);
 }

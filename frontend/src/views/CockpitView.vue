@@ -1792,6 +1792,7 @@ import type {
   TestReport,
   UpdateProjectRequest,
 } from '../types';
+import { getErrorMessage } from '../utils/errors';
 
 import ProjectCreateModal from '../components/ProjectCreateModal.vue';
 import PromptEditModal from '../components/PromptEditModal.vue';
@@ -1988,8 +1989,8 @@ async function onAiGenerateTasks() {
     if (createdTasks && createdTasks.length > 0) {
       alert(`✨ AI 成功为当前需求生成 ${createdTasks.length} 个任务！`);
     }
-  } catch (err: any) {
-    alert('AI 生成任务失败: ' + (err.message || err));
+  } catch (err) {
+    alert('AI 生成任务失败: ' + getErrorMessage(err));
   } finally {
     isGeneratingTasks.value = false;
   }
@@ -2009,8 +2010,8 @@ async function onAiSplitRequirement() {
       selectRequirement(subReqs[0], selectedProject.value);
       alert(`🪄 AI 成功将需求拆解为 ${subReqs.length} 个子需求！`);
     }
-  } catch (err: any) {
-    alert('AI 拆解需求失败: ' + (err.message || err));
+  } catch (err) {
+    alert('AI 拆解需求失败: ' + getErrorMessage(err));
   } finally {
     isSplittingRequirement.value = false;
   }
@@ -2126,8 +2127,8 @@ async function selectRequirement(req: Requirement, proj: Project) {
 
   requirementForm.title = req.title;
   requirementForm.content = req.content;
-  requirementForm.priority = req.priority as any;
-  requirementForm.status = req.status as any;
+  requirementForm.priority = req.priority;
+  requirementForm.status = req.status;
 
   await Promise.all([
     fetchRequirementPrompts(req.id),
@@ -2289,8 +2290,8 @@ async function createRectificationTag(task: Task, item: TestRectificationItem) {
     });
     item.tag_created = true;
     await refreshTags();
-  } catch (err: any) {
-    alert('整改点一键打标签失败: ' + (err.message || err));
+  } catch (err) {
+    alert('整改点一键打标签失败: ' + getErrorMessage(err));
   } finally {
     taggingRectificationIds.value.delete(tagKey);
   }
@@ -2323,8 +2324,8 @@ async function saveRequirementChanges() {
     if (selectedProject.value) {
       loadRequirementsForProject(selectedProject.value.id);
     }
-  } catch (err: any) {
-    alert('保存需求失败: ' + (err.message || err));
+  } catch (err) {
+    alert('保存需求失败: ' + getErrorMessage(err));
   } finally {
     savingRequirement.value = false;
   }
@@ -2344,8 +2345,8 @@ async function createRequirementTag() {
     newReqTagName.value = '';
     showAddReqTag.value = false;
     await refreshTags();
-  } catch (err: any) {
-    alert('创建标签失败: ' + (err.message || err));
+  } catch (err) {
+    alert('创建标签失败: ' + getErrorMessage(err));
   }
 }
 
@@ -2362,8 +2363,8 @@ async function createTaskTag(taskId: string) {
     newTaskTagName.value = '';
     activeTaskTagInputId.value = null;
     await refreshTags();
-  } catch (err: any) {
-    alert('创建任务标签失败: ' + (err.message || err));
+  } catch (err) {
+    alert('创建任务标签失败: ' + getErrorMessage(err));
   }
 }
 
@@ -2380,8 +2381,8 @@ async function createTestTag(taskId: string) {
     newTestTagName.value = '';
     activeTestTagInputId.value = null;
     await refreshTags();
-  } catch (err: any) {
-    alert('创建测试标签失败: ' + (err.message || err));
+  } catch (err) {
+    alert('创建测试标签失败: ' + getErrorMessage(err));
   }
 }
 
@@ -2389,8 +2390,8 @@ async function closeTagAction(tagId: string) {
   try {
     await api.closeTag(tagId);
     await refreshTags();
-  } catch (err: any) {
-    alert('关闭标签失败: ' + (err.message || err));
+  } catch (err) {
+    alert('关闭标签失败: ' + getErrorMessage(err));
   }
 }
 
@@ -2398,8 +2399,8 @@ async function reopenTagAction(tagId: string) {
   try {
     await api.reopenTag(tagId);
     await refreshTags();
-  } catch (err: any) {
-    alert('重新开启标签失败: ' + (err.message || err));
+  } catch (err) {
+    alert('重新开启标签失败: ' + getErrorMessage(err));
   }
 }
 
@@ -2408,8 +2409,8 @@ async function deleteTagAction(tagId: string) {
   try {
     await api.deleteTag(tagId);
     await refreshTags();
-  } catch (err: any) {
-    alert('删除标签失败: ' + (err.message || err));
+  } catch (err) {
+    alert('删除标签失败: ' + getErrorMessage(err));
   }
 }
 
@@ -2426,8 +2427,8 @@ async function rerunRequirementTag(tag: Tag) {
       currentExecutingTask.value = targetTask;
       openExecutionDrawer.value = true;
     }
-  } catch (err: any) {
-    alert('重跑标签失败: ' + (err.message || err));
+  } catch (err) {
+    alert('重跑标签失败: ' + getErrorMessage(err));
   }
 }
 
@@ -2449,8 +2450,8 @@ async function rerunTaskTag(task: Task, tag: Tag) {
       openExecutionDrawer.value = true;
       task.status = 'running';
     }
-  } catch (err: any) {
-    alert('重跑标签任务失败: ' + (err.message || err));
+  } catch (err) {
+    alert('重跑标签任务失败: ' + getErrorMessage(err));
   }
 }
 
@@ -2475,8 +2476,8 @@ async function rerunTestTag(task: Task, tag: Tag) {
       openExecutionDrawer.value = true;
       task.status = 'running';
     }
-  } catch (err: any) {
-    alert('重跑测试标签失败: ' + (err.message || err));
+  } catch (err) {
+    alert('重跑测试标签失败: ' + getErrorMessage(err));
   }
 }
 
@@ -2507,8 +2508,8 @@ async function runDevelopAction(task: Task, proj?: Project) {
       openExecutionDrawer.value = true;
       task.status = 'running';
     }
-  } catch (err: any) {
-    alert('启动开发任务失败: ' + (err.message || err));
+  } catch (err) {
+    alert('启动开发任务失败: ' + getErrorMessage(err));
   } finally {
     runningTaskId.value = null;
   }
@@ -2560,14 +2561,17 @@ async function runTestAction(task: Task, proj?: Project) {
       openExecutionDrawer.value = true;
       task.status = 'running';
     }
-  } catch (err: any) {
-    alert('启动测试任务失败: ' + (err.message || err));
+  } catch (err) {
+    alert('启动测试任务失败: ' + getErrorMessage(err));
   } finally {
     runningTaskId.value = null;
   }
 }
 
-function onTaskExecutionFinished() {
+function onTaskExecutionFinished(status: Task['status']) {
+  if (currentExecutingTask.value) {
+    currentExecutingTask.value.status = status;
+  }
   if (selectedRequirement.value) {
     fetchTasksForRequirement(selectedRequirement.value.id);
     refreshTags();
@@ -2633,8 +2637,8 @@ async function onPromptSaved(content: string) {
     } else if (promptModalOwnerType.value === 'task') {
       await fetchTaskPrompts(promptModalOwnerId.value);
     }
-  } catch (err: any) {
-    alert('保存提示词失败: ' + (err.message || err));
+  } catch (err) {
+    alert('保存提示词失败: ' + getErrorMessage(err));
   }
 }
 
@@ -2649,8 +2653,8 @@ async function deletePrompt(id: string, ownerType: string, ownerId: string) {
     } else if (ownerType === 'task') {
       await fetchTaskPrompts(ownerId);
     }
-  } catch (err: any) {
-    alert('删除失败: ' + (err.message || err));
+  } catch (err) {
+    alert('删除失败: ' + getErrorMessage(err));
   }
 }
 
@@ -2676,8 +2680,8 @@ async function movePrompt(index: number, delta: number, list: Prompt[], ownerTyp
     } else if (ownerType === 'task') {
       await fetchTaskPrompts(ownerId);
     }
-  } catch (err: any) {
-    alert('排序调整失败: ' + (err.message || err));
+  } catch (err) {
+    alert('排序调整失败: ' + getErrorMessage(err));
   }
 }
 
@@ -2709,8 +2713,8 @@ async function onUpdateProject(projectId: string, payload: UpdateProjectRequest)
       selectedProject.value = updated;
     }
     await loadRequirementsForProject(projectId);
-  } catch (err: any) {
-    alert('更新项目配置失败: ' + (err.message || err));
+  } catch (err) {
+    alert('更新项目配置失败: ' + getErrorMessage(err));
   }
 }
 
@@ -2723,8 +2727,8 @@ async function onSyncProjectGit(projectId: string) {
     if (selectedProject.value) {
       selectedProject.value = await api.getProject(projectId);
     }
-  } catch (err: any) {
-    alert('同步项目代码库失败: ' + (err.message || err));
+  } catch (err) {
+    alert('同步项目代码库失败: ' + getErrorMessage(err));
   } finally {
     syncingProjectId.value = null;
   }
@@ -2738,8 +2742,8 @@ async function onSyncRepoGit(projectId: string, repoId: string) {
     if (selectedProject.value) {
       selectedProject.value = await api.getProject(projectId);
     }
-  } catch (err: any) {
-    alert('同步代码库失败: ' + (err.message || err));
+  } catch (err) {
+    alert('同步代码库失败: ' + getErrorMessage(err));
   } finally {
     syncingRepoId.value = null;
   }
@@ -2754,8 +2758,8 @@ async function onCreateProject(payload: CreateProjectRequest) {
     expandedProjectIds.value.add(created.id);
     await loadRequirementsForProject(created.id);
     selectProject(created);
-  } catch (err: any) {
-    alert('创建项目失败: ' + (err.message || err));
+  } catch (err) {
+    alert('创建项目失败: ' + getErrorMessage(err));
   }
 }
 
@@ -2804,8 +2808,8 @@ async function onCreateRequirement(payload: CreateRequirementRequest & { initial
     if (proj) {
       selectRequirement(created, proj);
     }
-  } catch (err: any) {
-    alert('添加需求失败: ' + (err.message || err));
+  } catch (err) {
+    alert('添加需求失败: ' + getErrorMessage(err));
   }
 }
 
@@ -2820,8 +2824,8 @@ async function onCreateTask(payload: CreateTaskRequest) {
     if (selectedRequirement.value && selectedRequirement.value.id === payload.requirement_id) {
       await fetchTasksForRequirement(selectedRequirement.value.id);
     }
-  } catch (err: any) {
-    alert('新建任务失败: ' + (err.message || err));
+  } catch (err) {
+    alert('新建任务失败: ' + getErrorMessage(err));
   }
 }
 

@@ -357,6 +357,7 @@
 import { reactive, ref, watch } from 'vue';
 import { api } from '../api/client';
 import type { MaskedSettings, TestConnectionResponse, UpdateSettingsRequest } from '../types';
+import { getErrorMessage } from '../utils/errors';
 
 const props = defineProps<{
   isOpen: boolean;
@@ -428,10 +429,10 @@ async function testSshConn() {
       success: res.success,
       message: `${res.message} [SSH指令: ${res.resolved_ssh_command || 'ssh'}]`,
     };
-  } catch (err: any) {
+  } catch (err) {
     testResult.value = {
       success: false,
-      message: err.message || 'SSH 握手测试失败',
+      message: getErrorMessage(err, 'SSH 握手测试失败'),
     };
   } finally {
     testingSsh.value = false;
@@ -468,10 +469,10 @@ async function testConn(provider: string) {
       model,
     });
     testResult.value = res;
-  } catch (err: any) {
+  } catch (err) {
     testResult.value = {
       success: false,
-      message: err.message || '网络连接失败',
+      message: getErrorMessage(err, '网络连接失败'),
     };
   } finally {
     testingProvider.value = null;
@@ -509,8 +510,8 @@ async function saveSettings() {
     const updated = await api.updateSettings(payload);
     emit('saved', updated);
     close();
-  } catch (err: any) {
-    alert('保存设置失败: ' + (err.message || err));
+  } catch (err) {
+    alert('保存设置失败: ' + getErrorMessage(err));
   } finally {
     saving.value = false;
   }
